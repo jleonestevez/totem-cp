@@ -1,0 +1,1167 @@
+import { app, BrowserWindow, ipcMain, session, systemPreferences } from 'electron';
+import * as path from 'path';
+import * as os from 'os';
+import * as fs from 'fs/promises';
+import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { TranscribeClient, StartTranscriptionJobCommand, GetTranscriptionJobCommand } from '@aws-sdk/client-transcribe';
+import { TranscribeStreamingClient, StartStreamTranscriptionCommand } from '@aws-sdk/client-transcribe-streaming';
+import * as dotenv from 'dotenv';
+import * as crypto from 'crypto';
+import { SerialPort } from 'serialport';
+import { ReadlineParser } from '@serialport/parser-readline';
+import * as net from 'net';
+import { exec } from 'child_process';
+
+// Cargar variables de entorno del archivo .env
+dotenv.config();
+
+// En Linux / Raspberry Pi OS (Wayland/X11), forzar renderizado Xwayland/X11 y deshabilitar GPU crash
+if (process.platform === 'linux') {
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('disable-gpu');
+  app.commandLine.appendSwitch('disable-gpu-compositing');
+  app.commandLine.appendSwitch('disable-gpu-rasterization');
+  app.commandLine.appendSwitch('disable-software-rasterizer');
+  app.commandLine.appendSwitch('ozone-platform', 'x11');
+  app.commandLine.appendSwitch('no-sandbox');
+}
+
+// ── SISTEMA DE LOGGING EN DIRECTORIO OCULTO (~/.brave-turing/logs) ────────────
+const LOG_DIR = path.join(os.homedir(), '.brave-turing', 'logs');
+
+async function ensureLogDir() {
+  try {
+    await fs.mkdir(LOG_DIR, { recursive: true });
+  } catch (e) {}
+}
+
+function writeToLog(level: 'INFO' | 'WARN' | 'ERROR' | 'HTTP_REQ' | 'HTTP_RES', message: string, data?: any) {
+  ensureLogDir().then(() => {
+    const timestamp = new Date().toISOString();
+    const dateStr = timestamp.split('T')[0];
+    const logFilePath = path.join(LOG_DIR, `app_${dateStr}.log`);
+    const mainLogPath = path.join(LOG_DIR, 'app.log');
+
+    let formattedData = '';
+    if (data !== undefined) {
+      try {
+        formattedData = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+      } catch {
+        formattedData = String(data);
+      }
+    }
+
+    const logLine = `[${timestamp}] [${level}] ${message}${formattedData ? '\nPayload: ' + formattedData : ''}\n--------------------------------------------------------------------------------\n`;
+
+    if (level === 'ERROR') {
+      console.error(`[LOG] ${message}`);
+    } else {
+      console.log(`[LOG] ${message}`);
+    }
+
+    fs.appendFile(logFilePath, logLine).catch(() => {});
+    fs.appendFile(mainLogPath, logLine).catch(() => {});
+  });
+}
+
+writeToLog('INFO', `Sistema de logs iniciado en directorio oculto: ${LOG_DIR}`);
+
+process.on('uncaughtException', (error) => {
+  writeToLog('ERROR', `[UncaughtException] ${error.stack || error.message || error}`);
+});
+
+process.on('unhandledRejection', (reason) => {
+  writeToLog('ERROR', `[UnhandledRejection] ${reason}`);
+});
+
+let mainWindow: BrowserWindow | null = null;
+
+function createWindow() {
+  const isKiosk = process.argv.includes('--kiosk') || process.env.KIOSK === 'true';
+
+  mainWindow = new BrowserWindow({
+    width: 1100,
+    height: 700,
+    minWidth: 850,
+    minHeight: 600,
+    frame: !isKiosk, // Ocultar marco en modo kiosko
+    kiosk: isKiosk, // Activar modo kiosko de Electron
+    autoHideMenuBar: isKiosk,
+    backgroundColor: '#0c0f16', // Evita destello blanco al cargar
+    show: true, // Mostrar la ventana inmediatamente para evitar que quede oculta en Linux/Wayland
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false // Temporalmente desactivado para diagnóstico de micrófono
+    }
+  });
+
+  // Monitorear errores de carga y mensajes de consola del Renderer
+  mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
+    writeToLog('ERROR', `[did-fail-load] Error ${errorCode}: ${errorDescription} al cargar URL: ${validatedURL}`);
+  });
+
+  mainWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
+    writeToLog('INFO', `[Renderer L${level}] ${message} (${sourceId}:${line})`);
+  });
+
+  mainWindow.webContents.on('render-process-gone', (event, details) => {
+    writeToLog('ERROR', `[render-process-gone] Proceso renderizador finalizado: ${details.reason} (exitCode: ${details.exitCode})`);
+  });
+
+  // Cargar según el entorno (con soporte de puerto dinámico por colisiones)
+  if (app.isPackaged || process.env.NODE_ENV === 'production') {
+    mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
+  } else {
+    const devPort = process.env.VITE_PORT || '5173';
+    mainWindow.loadURL(`http://localhost:${devPort}`);
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+  }
+
+  // Asegurar visibilidad y foco inmediato
+  mainWindow.show();
+  mainWindow.focus();
+
+  if (isKiosk) {
+    mainWindow.setKiosk(true);
+  }
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+    if (isKiosk) {
+      mainWindow?.setKiosk(true);
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
+  // Monitorear maximizado para actualizar estado en el Renderer
+  mainWindow.on('maximize', () => {
+    mainWindow?.webContents.send('window-state-changed', { isMaximized: true });
+  });
+
+  mainWindow.on('unmaximize', () => {
+    mainWindow?.webContents.send('window-state-changed', { isMaximized: false });
+  });
+}
+
+// Inicialización de la aplicación
+app.whenReady().then(() => {
+  // Aprobar solicitudes de permiso de hardware y sincronización de manera segura
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    console.log(`[PermissionRequest] Solicitud de permiso: ${permission} para URL: ${webContents.getURL()}`);
+    if (permission === 'media' || permission === 'background-sync') {
+      return callback(true);
+    }
+    callback(false); // Denegar otros por defecto
+  });
+
+  // Verificar la validez de los permisos
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, origin) => {
+    console.log(`[PermissionCheck] Verificación de permiso: ${permission} desde origen: ${origin}`);
+    if (permission === 'media' || permission === 'background-sync') {
+      return true;
+    }
+    return false;
+  });
+
+  // Omitir errores de certificado SSL para dominios de desarrollo
+  app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
+    if (url.includes('dev.siga-cps.cl') || url.includes('localhost')) {
+      console.log(`[SSL Bypass] Aceptando certificado SSL no verificado para: ${url}`);
+      event.preventDefault();
+      callback(true);
+    } else {
+      callback(false);
+    }
+  });
+
+  // Solicitar permiso del micrófono a nivel de OS en macOS
+  if (process.platform === 'darwin') {
+    try {
+      const status = systemPreferences.getMediaAccessStatus('microphone');
+      console.log(`[OS Permission] Estado inicial de micrófono: ${status}`);
+      if (status === 'not-determined') {
+        systemPreferences.askForMediaAccess('microphone').then((granted) => {
+          console.log(`[OS Permission] Resultado de askForMediaAccess: ${granted}`);
+        });
+      }
+    } catch (err) {
+      console.error('Error al solicitar permiso de micrófono en macOS:', err);
+    }
+  }
+
+  createWindow();
+
+  // ── Log de terminales USB/Serial detectados al arrancar ───────────────────
+  SerialPort.list().then((ports) => {
+    console.log('\n╔══════════════════════════════════════════════════════╗');
+    console.log('║        DISPOSITIVOS USB / SERIAL DETECTADOS          ║');
+    console.log('╠══════════════════════════════════════════════════════╣');
+    if (ports.length === 0) {
+      console.log('║  (ningún puerto serial encontrado)                   ║');
+    } else {
+      ports.forEach((p, i) => {
+        const pax = isPaxDevice(p) ? ' ◀ POS PAX' : '';
+        const path   = (p.path           || '—').padEnd(18);
+        const vendor = (p.manufacturer   || p.vendorId || '—').slice(0, 20).padEnd(20);
+        const pid    = `VID:${p.vendorId || '?'} PID:${p.productId || '?'}`;
+        console.log(`║  [${String(i + 1).padStart(2)}] ${path} ${vendor} ${pid}${pax}`);
+      });
+    }
+    console.log('╚══════════════════════════════════════════════════════╝\n');
+  }).catch((err) => {
+    console.error('[POS] Error al listar puertos seriales al inicio:', err.message);
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});
+
+// ==========================================
+// CANALES IPC SEGUROS
+// ==========================================
+
+// 1. Controles de Ventana Personalizados
+ipcMain.handle('window-minimize', () => {
+  mainWindow?.minimize();
+});
+
+ipcMain.handle('window-maximize', () => {
+  if (!mainWindow) return false;
+  if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize();
+    return false;
+  } else {
+    mainWindow.maximize();
+    return true;
+  }
+});
+
+ipcMain.handle('window-close', () => {
+  mainWindow?.close();
+});
+
+ipcMain.handle('window-is-maximized', () => {
+  return mainWindow?.isMaximized() || false;
+});
+
+ipcMain.handle('window-set-kiosk', (event, enabled: boolean) => {
+  if (!mainWindow) return false;
+  mainWindow.setKiosk(enabled);
+  // En macOS/Linux setKiosk puede ocultar el menú de la aplicación, es un comportamiento correcto para totems
+  return mainWindow.isKiosk();
+});
+
+ipcMain.handle('window-is-kiosk', () => {
+  return mainWindow?.isKiosk() || false;
+});
+
+// 2. Monitoreo del Sistema (Native OS Operations)
+function getCPUTimes() {
+  const cpus = os.cpus();
+  let user = 0, nice = 0, sys = 0, idle = 0, irq = 0;
+  for (const cpu of cpus) {
+    user += cpu.times.user;
+    nice += cpu.times.nice;
+    sys += cpu.times.sys;
+    idle += cpu.times.idle;
+    irq += cpu.times.irq;
+  }
+  const total = user + nice + sys + idle + irq;
+  return { idle, total };
+}
+
+function getCPUUsage(): Promise<number> {
+  return new Promise((resolve) => {
+    const startStats = getCPUTimes();
+    setTimeout(() => {
+      const endStats = getCPUTimes();
+      const idleDiff = endStats.idle - startStats.idle;
+      const totalDiff = endStats.total - startStats.total;
+      if (totalDiff === 0) {
+        resolve(0);
+        return;
+      }
+      const percentage = 100 - Math.floor((100 * idleDiff) / totalDiff);
+      resolve(percentage);
+    }, 300);
+  });
+}
+
+ipcMain.handle('sys-get-metrics', async () => {
+  const cpus = os.cpus();
+  const cpuUsage = await getCPUUsage();
+  
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const usedMem = totalMem - freeMem;
+  const memPercentage = Math.round((usedMem / totalMem) * 100);
+
+  return {
+    cpu: {
+      model: cpus[0]?.model || 'Desconocido',
+      cores: cpus.length,
+      usage: cpuUsage,
+      speed: cpus[0]?.speed || 0
+    },
+    memory: {
+      total: totalMem,
+      free: freeMem,
+      used: usedMem,
+      usage: memPercentage
+    },
+    os: {
+      platform: os.platform(),
+      release: os.release(),
+      arch: os.arch(),
+      uptime: os.uptime(),
+      hostname: os.hostname()
+    }
+  };
+});
+
+// 3. Explorador de Archivos Seguro
+ipcMain.handle('fs-get-home-dir', () => {
+  return os.homedir();
+});
+
+ipcMain.handle('fs-list-dir', async (event, dirPath: string) => {
+  try {
+    // Resolver y normalizar ruta de forma segura para evitar saltos maliciosos
+    const resolvedPath = path.resolve(dirPath);
+    
+    const files = await fs.readdir(resolvedPath, { withFileTypes: true });
+    const fileList = [];
+
+    for (const file of files) {
+      let size = 0;
+      let mtime = new Date();
+
+      if (file.isFile()) {
+        try {
+          const stats = await fs.stat(path.join(resolvedPath, file.name));
+          size = stats.size;
+          mtime = stats.mtime;
+        } catch {
+          // Ignorar archivos inaccesibles o bloqueados
+        }
+      }
+
+      fileList.push({
+        name: file.name,
+        isDirectory: file.isDirectory(),
+        size: size,
+        modifiedAt: mtime.toISOString()
+      });
+    }
+
+    // Ordenar: Directorios primero, luego archivos, alfabéticamente
+    fileList.sort((a, b) => {
+      if (a.isDirectory && !b.isDirectory) return -1;
+      if (!a.isDirectory && b.isDirectory) return 1;
+      return a.name.localeCompare(b.name);
+    });
+
+    return {
+      success: true,
+      files: fileList,
+      currentPath: resolvedPath
+    };
+  } catch (error: any) {
+    return {
+      success: false,
+      error: error.message || 'Error desconocido al acceder al directorio.'
+    };
+  }
+});
+
+// 4. Servicio de Dictado por Voz con AWS Transcribe (Streaming en tiempo real)
+class AudioQueue {
+  private chunks: Uint8Array[] = [];
+  private resolveNext: (() => void) | null = null;
+  private done = false;
+
+  push(chunk: Uint8Array) {
+    if (this.done) return;
+    this.chunks.push(chunk);
+    if (this.resolveNext) {
+      this.resolveNext();
+      this.resolveNext = null;
+    }
+  }
+
+  stop() {
+    this.done = true;
+    if (this.resolveNext) {
+      this.resolveNext();
+      this.resolveNext = null;
+    }
+  }
+
+  async *[Symbol.asyncIterator]() {
+    while (!this.done || this.chunks.length > 0) {
+      if (this.chunks.length === 0) {
+        await new Promise<void>((resolve) => {
+          this.resolveNext = resolve;
+        });
+      }
+      const chunk = this.chunks.shift();
+      if (chunk) {
+        yield {
+          AudioEvent: {
+            AudioChunk: chunk
+          }
+        };
+      }
+    }
+  }
+}
+
+let activeSession: {
+  queue: AudioQueue;
+  client: TranscribeStreamingClient;
+  isRunning: boolean;
+} | null = null;
+
+async function startTranscriptionStream(
+  sender: Electron.WebContents,
+  client: TranscribeStreamingClient,
+  queue: AudioQueue
+) {
+  try {
+    const command = new StartStreamTranscriptionCommand({
+      LanguageCode: 'es-MX', // Español (México/Latinoamérica) - es-CL no está soportado en modo streaming
+      MediaEncoding: 'pcm',
+      MediaSampleRateHertz: 16000,
+      AudioStream: queue
+    });
+
+    const response = await client.send(command);
+
+    if (response.TranscriptResultStream) {
+      for await (const event of response.TranscriptResultStream) {
+        const results = event.TranscriptEvent?.Transcript?.Results;
+        if (results && results.length > 0) {
+          const result = results[0];
+          const transcript = result.Alternatives?.[0]?.Transcript || '';
+          const isFinal = !result.IsPartial;
+
+          if (!sender.isDestroyed()) {
+            sender.send('voice-transcribe-result', {
+              text: transcript,
+              isFinal
+            });
+          }
+        }
+      }
+    }
+  } catch (error: any) {
+    console.error('❌ Error en el stream de Transcribe:', error);
+    if (!sender.isDestroyed()) {
+      sender.send('voice-transcribe-error', {
+        message: error.message || 'Error en AWS Transcribe Streaming.'
+      });
+    }
+  }
+}
+
+ipcMain.handle('voice-transcribe-start', async (event) => {
+  try {
+    const awsRegion = process.env.AWS_REGION || 'us-east-1';
+    const awsAccessKeyId = process.env.AWS_ACCESS_KEY_ID;
+    const awsSecretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
+
+    // Con streaming ya no requerimos AWS_S3_BUCKET
+    if (!awsAccessKeyId || !awsSecretAccessKey) {
+      console.warn('⚠️ Credenciales de AWS no configuradas completamente en el archivo .env.');
+      return {
+        success: false,
+        error: 'AWS_NOT_CONFIGURED',
+        message: 'AWS no está configurado. Por favor, crea un archivo .env con AWS_ACCESS_KEY_ID y AWS_SECRET_ACCESS_KEY.'
+      };
+    }
+
+    if (activeSession) {
+      try {
+        activeSession.queue.stop();
+        activeSession.client.destroy();
+      } catch (err) {
+        // Ignorar errores al cerrar sesión previa
+      }
+      activeSession = null;
+    }
+
+    console.log('[AWS Transcribe] Iniciando stream de transcripción en tiempo real...');
+    const queue = new AudioQueue();
+    const client = new TranscribeStreamingClient({
+      region: awsRegion,
+      credentials: {
+        accessKeyId: awsAccessKeyId,
+        secretAccessKey: awsSecretAccessKey
+      }
+    });
+
+    activeSession = {
+      queue,
+      client,
+      isRunning: true
+    };
+
+    // Lanzar el procesamiento del stream de forma asíncrona
+    startTranscriptionStream(event.sender, client, queue);
+
+    return { success: true };
+  } catch (error: any) {
+    console.error('❌ Error al iniciar voice-transcribe-start:', error);
+    return {
+      success: false,
+      error: 'TRANSCRIBE_START_ERROR',
+      message: error.message || 'Error al iniciar la transcripción en AWS.'
+    };
+  }
+});
+
+ipcMain.handle('voice-transcribe-stop', async () => {
+  if (activeSession) {
+    console.log('[AWS Transcribe] Deteniendo stream de transcripción...');
+    activeSession.queue.stop();
+    activeSession = null;
+  }
+  return { success: true };
+});
+
+ipcMain.on('voice-transcribe-chunk', (event, arrayBuffer: ArrayBuffer) => {
+  if (activeSession && activeSession.isRunning) {
+    const buffer = Buffer.from(arrayBuffer);
+    activeSession.queue.push(buffer);
+  }
+});
+
+// 5. Logger de Depuración del Renderer
+ipcMain.on('app-log', (event, message: string) => {
+  writeToLog('INFO', `[Renderer] ${message}`);
+});
+
+ipcMain.on('app-error', (event, message: string) => {
+  writeToLog('ERROR', `[Renderer] ${message}`);
+});
+
+ipcMain.handle('sys-get-log-path', () => {
+  return {
+    logDir: LOG_DIR,
+    mainLog: path.join(LOG_DIR, 'app.log')
+  };
+});
+
+// 6. Autenticación nativa (Bypass de restricciones de navegador / CORS / Certificados)
+ipcMain.handle('auth-login', async (event, { email, password, url }) => {
+  const targetUrl = url || "https://dev.siga-cps.cl/api/auth/login";
+  const startTime = Date.now();
+
+  writeToLog('HTTP_REQ', `[auth-login] POST ${targetUrl}`, { email, passwordLength: password?.length });
+
+  const oldReject = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    if (targetUrl.includes("dev.siga-cps.cl")) {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    }
+
+    const response = await fetch(targetUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ email, password }),
+    });
+
+    const status = response.status;
+    const text = await response.text();
+    const durationMs = Date.now() - startTime;
+
+    writeToLog('HTTP_RES', `[auth-login] HTTP ${status} (${durationMs}ms) desde ${targetUrl}`, { status, body: text });
+
+    return { success: true, status, text };
+  } catch (err: any) {
+    const durationMs = Date.now() - startTime;
+    writeToLog('ERROR', `[auth-login] Excepción HTTP (${durationMs}ms): ${err.message || err}`);
+    return { success: false, error: err.message || err };
+  } finally {
+    if (oldReject !== undefined) {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = oldReject;
+    } else {
+      delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    }
+  }
+});
+
+// 7. Peticiones API genéricas (Bypass de CORS/SSL y inyección de token desde el main)
+ipcMain.handle('api-request', async (event, { url, method, headers, body }) => {
+  const startTime = Date.now();
+  const httpMethod = method || "GET";
+
+  writeToLog('HTTP_REQ', `[api-request] ${httpMethod} ${url}`, { headers, body });
+
+  const oldReject = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    if (url.includes("dev.siga-cps.cl")) {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    }
+
+    const response = await fetch(url, {
+      method: httpMethod,
+      headers: headers || {},
+      body: body ? body : undefined,
+    });
+
+    const status = response.status;
+    const text = await response.text();
+    const durationMs = Date.now() - startTime;
+
+    writeToLog('HTTP_RES', `[api-request] HTTP ${status} (${durationMs}ms) desde ${url}`, { status, body: text });
+
+    return { success: true, status, text };
+  } catch (err: any) {
+    const durationMs = Date.now() - startTime;
+    writeToLog('ERROR', `[api-request] Excepción HTTP (${durationMs}ms) a ${url}: ${err.message || err}`);
+    return { success: false, error: err.message || err };
+  } finally {
+    if (oldReject !== undefined) {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = oldReject;
+    } else {
+      delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    }
+  }
+});
+
+// ==========================================
+// 8. SERVICIO POS PAX IM30 / TRANSBANK
+// ==========================================
+
+// ── Constantes del protocolo Transbank POS Integrado ──────────────────────────
+const STX = 0x02;
+const ETX = 0x03;
+const ACK = 0x06;
+
+const CMD_POLL      = '0100';
+const CMD_SALE      = '0200';
+
+const ACK_TIMEOUT      = 3_000;   // ms para recibir ACK
+const POLL_TIMEOUT     = 4_000;   // ms al sondear un puerto
+const RESPONSE_TIMEOUT = 90_000;  // ms esperando respuesta de venta
+const POS_PORT = parseInt(process.env.POS_PORT || '11335', 10);
+let activeSocket: net.Socket | null = null;
+let posTransaction: PosTransaction | null = null;
+let posResponseTimer: ReturnType<typeof setTimeout> | null = null;
+let posPollInterval: ReturnType<typeof setInterval> | null = null;
+
+/** Vendor IDs USB conocidos para terminales PAX */
+const PAX_VENDOR_IDS = new Set([
+  '214e', '2d2d', '1a86', '067b', '0403', '10c4', '2fb8', '0e8d', '294a'
+]);
+
+function isPaxDevice(port: any): boolean {
+  if (!port) return false;
+  const vid = (port.vendorId || '').toLowerCase();
+  const manufacturer = (port.manufacturer || '').toLowerCase();
+  if (PAX_VENDOR_IDS.has(vid)) return true;
+  if (manufacturer.includes('alps') || manufacturer.includes('pax')) return true;
+  return false;
+}
+
+// ── Ejecutar comando ADB forward ──────────────────────────────────────────────
+function setupAdbForward(): Promise<boolean> {
+  return new Promise((resolve) => {
+    exec(`adb forward tcp:${POS_PORT} tcp:${POS_PORT}`, (err, stdout, stderr) => {
+      if (err) {
+        console.error('[POS] Error al configurar adb forward:', stderr || err.message);
+        resolve(false);
+      } else {
+        console.log(`[POS] ADB Forward ${POS_PORT} -> ${POS_PORT} configurado con éxito`);
+        resolve(true);
+      }
+    });
+  });
+}
+
+// ── Cerrar la conexión socket activa ─────────────────────────────────────────
+async function closePort(): Promise<void> {
+  if (activeSocket) {
+    activeSocket.destroy();
+    activeSocket = null;
+  }
+}
+
+// ── Sondear si el bridge TCP está activo en el terminal ────────────────────────
+async function pollPort(): Promise<boolean> {
+  const host = process.env.POS_HOST || '127.0.0.1';
+
+  if (host === '127.0.0.1' || host === 'localhost') {
+    const forwardOk = await setupAdbForward();
+    if (!forwardOk) return false;
+  }
+
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ port: POS_PORT, host });
+    socket.setTimeout(1500);
+
+    socket.on('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+
+    socket.on('error', () => {
+      resolve(false);
+    });
+
+    socket.on('timeout', () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+// ── Auto-detectar el puerto POS (Bridge TCP) ──────────────────────────────────
+async function autoDetectPosPort(): Promise<{ path: string; baudRate: number } | null> {
+  const ok = await pollPort();
+  const host = process.env.POS_HOST || '127.0.0.1';
+  if (ok) {
+    console.log(`[POS] Terminal encontrado vía Bridge TCP (${host}:${POS_PORT})`);
+    return { path: `${host}:${POS_PORT}`, baudRate: 0 };
+  }
+  return null;
+}
+
+// ── Mapear respuesta Klap a formato camelCase esperado por el Frontend ──────────
+function mapKlapResponse(klap: any): Record<string, unknown> {
+  return {
+    responseCode:        klap.RESULT_CODE === '01' ? '00' : (klap.RESULT_CODE || '99'),
+    message:             klap.RESULT_MESSAGE || '',
+    commerceCode:        klap.MERCHANT_RUT || '',
+    terminalId:          klap.N_TERMINAL || '',
+    authorizationCode:   klap.AUTH_CODE || '',
+    amount:              typeof klap.AMOUNT === 'number' ? klap.AMOUNT : parseInt(klap.AMOUNT || '0', 10),
+    lastFourDigits:      klap.LAST_4_DIGITS ? `****${klap.LAST_4_DIGITS}` : '',
+    cardType:            klap.CARD_TYPE || '',
+    cardBrand:           klap.CARD_BRAND || '',
+    operationNumber:     klap.PARTNER_CODE || '',
+    ticketNumber:        klap.MC_CODE || '',
+    accountingDate:      '',
+    realDate:            '',
+    realTime:            '',
+  };
+}
+
+// ── Emitir actualización de transacción al Renderer ──────────────────────────
+function emitTxUpdate(status: string, extra: Partial<PosTransaction & { message?: string }> = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (posTransaction) posTransaction.status = status;
+  mainWindow.webContents.send('pos:transactionUpdate', {
+    status,
+    transactionId: posTransaction?.transactionId,
+    result: posTransaction?.result,
+    message: extra.message,
+    ...extra,
+  });
+}
+
+// ── Limpiar estado de transacción activa ──────────────────────────────────────
+function clearTransaction() {
+  if (posResponseTimer) { clearTimeout(posResponseTimer); posResponseTimer = null; }
+  if (posPollInterval) { clearInterval(posPollInterval); posPollInterval = null; }
+  posTransaction = null;
+  closePort().catch(() => {});
+}
+
+// ── Handler: listar todos los puertos ────────────────────────────────────────
+ipcMain.handle('pos-get-devices', async () => {
+  const ok = await pollPort();
+  const host = process.env.POS_HOST || '127.0.0.1';
+  if (ok) {
+    return [{ path: `${host}:${POS_PORT}`, manufacturer: 'Nexgo (Bridge)', isPOS: true }];
+  }
+  return [];
+});
+
+// ── Handler: listar solo terminales POS ──────────────────────────────────────
+ipcMain.handle('pos-get-pos-devices', async () => {
+  const ok = await pollPort();
+  const host = process.env.POS_HOST || '127.0.0.1';
+  if (ok) {
+    return [{ path: `${host}:${POS_PORT}`, manufacturer: 'Nexgo (Bridge)', isPOS: true }];
+  }
+  return [];
+});
+
+// ── Handler: auto-detectar puerto ────────────────────────────────────────────
+ipcMain.handle('pos-auto-detect', async () => {
+  return await autoDetectPosPort();
+});
+
+// ── Handler: POLL manual ──────────────────────────────────────────────────────
+ipcMain.handle('pos-poll', async (event, portPath: string) => {
+  const ok = await pollPort();
+  return {
+    success: ok,
+    connected: ok,
+    error: ok ? undefined : 'No se pudo conectar al Bridge del terminal (Klap).',
+  };
+});
+
+// ── Handler: iniciar cargo (venta) ────────────────────────────────────────────
+ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: string) => {
+  // Si hay transacción activa, rechazar
+  if (posTransaction && posTransaction.status !== 'cancelled' && posTransaction.status !== 'error') {
+    throw new Error('Ya hay una transacción en curso. Llama cancelTransaction() primero.');
+  }
+
+  const txId = `txn_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  posTransaction = {
+    transactionId: txId,
+    amount: Math.round(amount),
+    status: 'initiated',
+    result: null,
+    startedAt: Date.now(),
+  };
+
+  // Detectar y abrir puerto (Bridge TCP)
+  const deviceInfo = await autoDetectPosPort();
+  const host = process.env.POS_HOST || '127.0.0.1';
+  if (!deviceInfo) {
+    posTransaction.status = 'error';
+    emitTxUpdate('error', { message: `Bridge TCP del terminal POS no encontrado (${host}:${POS_PORT}).` });
+    clearTransaction();
+    throw new Error('Terminal POS no encontrado.');
+  }
+
+  emitTxUpdate('sent');
+
+  // 1. Conectar y enviar el comando PAY
+  try {
+    await closePort();
+    
+    await new Promise<void>((resolve, reject) => {
+      activeSocket = net.createConnection({ port: POS_PORT, host }, () => {
+        console.log(`[POS TCP] Conectado para iniciar pago en ${host}:${POS_PORT}`);
+        const payload = {
+          cmd: 'PAY',
+          amount: Math.round(amount),
+          partner_code: reference || txId
+        };
+        activeSocket?.write(JSON.stringify(payload) + '\n');
+      });
+
+      activeSocket.once('data', (chunk) => {
+        try {
+          const res = JSON.parse(chunk.toString().trim());
+          if (res && res.RESULT_CODE === '00') {
+            console.log('[POS TCP] Comando PAY aceptado por el Bridge');
+            resolve();
+          } else {
+            reject(new Error(res.RESULT_MESSAGE || 'Rechazado al iniciar'));
+          }
+        } catch (e) {
+          reject(new Error('Respuesta inválida al iniciar'));
+        }
+      });
+
+      activeSocket.once('error', (err) => {
+        reject(err);
+      });
+    });
+
+    // Cerrar el socket inicial
+    await closePort();
+
+  } catch (err: any) {
+    posTransaction.status = 'error';
+    emitTxUpdate('error', { message: `No se pudo iniciar la transacción en el Bridge: ${err.message}` });
+    clearTransaction();
+    throw err;
+  }
+
+  emitTxUpdate('waiting');
+
+  // 2. Iniciar Polling de Estado
+  posPollInterval = setInterval(async () => {
+    try {
+      const host = process.env.POS_HOST || '127.0.0.1';
+      const pollSocket = net.createConnection({ port: POS_PORT, host }, () => {
+        pollSocket.write(JSON.stringify({ cmd: 'POLL_STATUS' }) + '\n');
+      });
+
+      pollSocket.once('data', (chunk) => {
+        pollSocket.destroy();
+        try {
+          const response = JSON.parse(chunk.toString().trim());
+          
+          if (response && response.status) {
+            const status = response.status;
+            
+            // Si el estado cambió en el bridge, actualizar en Electron
+            if (status !== 'idle' && status !== 'waiting') {
+              // Detener polling y timer
+              if (posPollInterval) { clearInterval(posPollInterval); posPollInterval = null; }
+              if (posResponseTimer) { clearTimeout(posResponseTimer); posResponseTimer = null; }
+
+              const result = response.result ? mapKlapResponse(response.result) : null;
+              posTransaction!.result = result;
+
+              if (status === 'approved') {
+                posTransaction!.status = 'approved';
+                emitTxUpdate('approved');
+                console.log('[POS TCP] ✅ Transacción APROBADA (via polling)');
+              } else if (status === 'cancelled') {
+                posTransaction!.status = 'cancelled';
+                emitTxUpdate('cancelled', { message: 'Transacción cancelada por el usuario.' });
+                console.warn('[POS TCP] 🚫 Transacción CANCELADA (via polling)');
+              } else {
+                posTransaction!.status = 'rejected';
+                emitTxUpdate('rejected', { message: response.result?.RESULT_MESSAGE || 'Transacción rechazada o fallida' });
+                console.warn(`[POS TCP] ❌ Transacción RECHAZADA (via polling)`);
+              }
+              clearTransaction();
+            }
+          }
+        } catch (e: any) {
+          console.error('[POS TCP] Error procesando JSON de polling:', e.message);
+        }
+      });
+
+      pollSocket.on('error', (err) => {
+        // Ignorar fallos temporales de conexión del poll individual
+        console.warn('[POS TCP] Advertencia en polling de estado:', err.message);
+      });
+
+    } catch (e: any) {
+      console.warn('[POS TCP] Error al abrir socket de polling:', e.message);
+    }
+  }, 1500);
+
+  // Escuchar la respuesta final (90s)
+  posResponseTimer = setTimeout(() => {
+    console.warn('[POS TCP] Timeout de respuesta de venta (90s)');
+    if (posPollInterval) { clearInterval(posPollInterval); posPollInterval = null; }
+    posTransaction && (posTransaction.status = 'timeout');
+    emitTxUpdate('timeout', { message: 'El terminal no respondió en el tiempo máximo.' });
+    clearTransaction();
+  }, RESPONSE_TIMEOUT);
+
+  return {
+    transactionId: txId,
+    device: deviceInfo,
+    amount: Math.round(amount),
+    status: 'initiated',
+  };
+});
+
+// ── Handler: cancelar transacción activa ──────────────────────────────────────
+ipcMain.handle('pos-cancel-transaction', async () => {
+  if (!posTransaction) {
+    return { success: false, error: 'No hay transacción activa.' };
+  }
+
+  const prevStatus = posTransaction.status;
+  posTransaction.status = 'cancelled';
+  emitTxUpdate('cancelled', { message: 'Transacción cancelada por el operador.' });
+
+  console.log(`[POS TCP] Cancelando transacción (estaba: ${prevStatus})`);
+  
+  // Matar el proceso de la app Vender mediante ADB
+  exec('adb shell am force-stop cl.multicaja.alimentacion', (err) => {
+    if (err) {
+      console.warn('[POS] No se pudo hacer force-stop de la app Vender:', err.message);
+    }
+  });
+
+  clearTransaction();
+  return { success: true };
+});
+
+// ── Handler: consultar estado de transacción ──────────────────────────────────
+ipcMain.handle('pos-get-transaction-status', async () => {
+  return {
+    active: posTransaction !== null,
+    transaction: posTransaction,
+  };
+});
+
+// ── Handler: imprimir PDF desde URL ──────────────────────────────────────────
+ipcMain.handle('pos-print-pdf', async (event, pdfUrl: string) => {
+  console.log(`[PRINT] Solicitud para imprimir PDF: ${pdfUrl}`);
+  try {
+    const response = await fetch(pdfUrl);
+    if (!response.ok) throw new Error(`Fallo al descargar PDF: ${response.statusText}`);
+    
+    const arrayBuffer = await response.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+
+    const tempDir = os.tmpdir();
+    const tempFilePath = path.join(tempDir, `print_${Date.now()}.pdf`);
+    await fs.writeFile(tempFilePath, buffer);
+
+    console.log(`[PRINT] PDF descargado en: ${tempFilePath}. Enviando a 'lp'...`);
+
+    return new Promise((resolve, reject) => {
+      exec(`lp "${tempFilePath}" || cat "${tempFilePath}" > /dev/usb/lp0`, (err, stdout, stderr) => {
+        fs.unlink(tempFilePath).catch(() => {});
+        if (err) {
+          console.error('[PRINT] Error al ejecutar lp:', stderr || err.message);
+          reject(new Error(stderr || err.message));
+        } else {
+          console.log('[PRINT] Impresión enviada con éxito:', stdout.trim());
+          resolve({ success: true, stdout: stdout.trim() });
+        }
+      });
+    });
+  } catch (err: any) {
+    console.error('[PRINT] Error en pos-print-pdf:', err.message);
+    throw err;
+  }
+});
+
+// ── Handler: consultar disponibilidad de impresora ──────────────────────────
+ipcMain.handle('pos-check-printer', async () => {
+  return new Promise((resolve) => {
+    exec('ls /dev/usb/lp* 2>/dev/null || lpstat -p 2>/dev/null', (err, stdout) => {
+      const available = !err && stdout.trim().length > 0;
+      console.log(`[PRINT] Verificación de impresora: disponible=${available}`);
+      resolve({ available, details: stdout.trim() });
+    });
+  });
+});
+
+// ── Handler: imprimir ticket de texto raw (ESC/POS) directo a impresora ──────
+ipcMain.handle('pos-print-raw-ticket', async (event, data: any) => {
+  return new Promise((resolve, reject) => {
+    const ahora = new Date().toLocaleString("es-CL");
+    const patente = data.patente || "S/P";
+    const montoStr = data.monto ? `$${Number(data.monto).toLocaleString("es-CL")} CLP` : "$0 CLP";
+    const folio = data.folio || "B" + Math.floor(100000 + Math.random() * 900000);
+    const authCode = data.authCode || "N/A";
+    const tarjeta = data.cardBrand ? `${data.cardBrand} ${data.lastFourDigits || ''}`.trim() : "TARJETA";
+
+    // ── Secuencia ESC/POS completa para NII NP-K30 ───────────────────────
+    const ESC_INIT   = Buffer.from([0x1B, 0x40]);           // ESC @ - reset
+    const CENTER_ON  = Buffer.from([0x1B, 0x61, 0x01]);     // ESC a 1 - centrado
+    const CENTER_OFF = Buffer.from([0x1B, 0x61, 0x00]);     // ESC a 0 - izquierda
+    const BOLD_ON    = Buffer.from([0x1B, 0x45, 0x01]);     // ESC E 1 - negrita
+    const BOLD_OFF   = Buffer.from([0x1B, 0x45, 0x00]);     // ESC E 0 - normal
+    // Avanzar 6 líneas para que el papel quede posicionado para el corte
+    const FEED       = Buffer.from([0x1B, 0x64, 0x0C]);     // ESC d 12 - avanzar 12 líneas
+    // ESC i = full cut (comando confirmado para NII NP-K30)
+    const CUT_FULL   = Buffer.from([0x1B, 0x69]);            // ESC i - corte total NP-K30
+
+    const textBody =
+      `================================\n` +
+      `  CENTRAL PARKING CHILE S.A.  \n` +
+      `     BOLETA ELECTRONICA       \n` +
+      `================================\n` +
+      `Folio   : ${folio}\n` +
+      `Fecha   : ${ahora}\n` +
+      `Patente : ${patente}\n` +
+      `Total   : ${montoStr}\n` +
+      `Pago    : ${tarjeta}\n` +
+      `Cod.Auth: ${authCode}\n` +
+      `Estado  : APROBADO\n` +
+      `================================\n` +
+      ` Tienes 15 minutos para salir \n` +
+      `   Gracias por preferirnos!   \n` +
+      `================================\n`;
+
+    const ticketBuf = Buffer.concat([
+      ESC_INIT,
+      CENTER_ON,
+      BOLD_ON,
+      Buffer.from(textBody, 'latin1'),
+      BOLD_OFF,
+      CENTER_OFF,
+      FEED,
+      CUT_FULL
+    ]);
+
+    const printerDevice = '/dev/usb/lp0';
+    console.log('[PRINT] Escribiendo ticket ESC/POS directo a', printerDevice);
+    writeToLog('INFO', `[PRINT] Enviando ticket raw a ${printerDevice} (${ticketBuf.length} bytes)`);
+
+    try {
+      // Usar require sincrónico (esbuild compila a CJS, require disponible)
+      const fsSync = require('fs');
+      fsSync.writeFileSync(printerDevice, ticketBuf);
+      console.log('[PRINT] Ticket ESC/POS enviado con corte de papel (GS V 0).');
+      writeToLog('INFO', '[PRINT] Ticket impreso y cortado correctamente.');
+      resolve({ success: true });
+    } catch (err: any) {
+      console.error('[PRINT] Error escribiendo a', printerDevice, ':', err.message);
+      writeToLog('ERROR', `[PRINT] Error al escribir ticket: ${err.message}`);
+      // Fallback: lpr
+      const tmpPath = path.join(os.tmpdir(), `ticket_${Date.now()}.bin`);
+      try {
+        require('fs').writeFileSync(tmpPath, ticketBuf);
+        exec(`lpr "${tmpPath}" 2>/dev/null`, (e2: any) => {
+          try { require('fs').unlinkSync(tmpPath); } catch {}
+          if (e2) reject(new Error(err.message));
+          else resolve({ success: true });
+        });
+      } catch (e3: any) {
+        reject(new Error(e3.message));
+      }
+    }
+  });
+});
+
+// ── Handler: imprimir ticket de prueba en la impresora térmica ────────────────
+ipcMain.handle('pos-print-test-page', async () => {
+  return new Promise((resolve, reject) => {
+    const dateStr = new Date().toLocaleString("es-CL");
+
+    const ESC_INIT  = Buffer.from([0x1B, 0x40]);
+    const CENTER_ON = Buffer.from([0x1B, 0x61, 0x01]);
+    const BOLD_ON   = Buffer.from([0x1B, 0x45, 0x01]);
+    const BOLD_OFF  = Buffer.from([0x1B, 0x45, 0x00]);
+    const FEED      = Buffer.from([0x1B, 0x64, 0x0C]);       // avanzar 12 líneas
+    const CUT_FULL  = Buffer.from([0x1B, 0x69]);              // ESC i - full cut NP-K30 (confirmado)
+
+    const body =
+      `================================\n` +
+      `     PRUEBA DE IMPRESION       \n` +
+      `  TOTEM CENTRAL PARKING S.A.  \n` +
+      `================================\n` +
+      `Fecha  : ${dateStr}\n` +
+      `Estado : IMPRESORA ONLINE (OK)\n` +
+      `Modelo : NII NP-K30\n` +
+      `Puerto : /dev/usb/lp0\n` +
+      `================================\n`;
+
+    const buf = Buffer.concat([ESC_INIT, CENTER_ON, BOLD_ON, Buffer.from(body, 'latin1'), BOLD_OFF, FEED, CUT_FULL]);
+
+    console.log('[PRINT] Enviando ticket de prueba a la impresora térmica...');
+    writeToLog('INFO', '[PRINT] Verificación de impresora: enviando página de prueba NP-K30...');
+
+    try {
+      const fsSync = require('fs');
+      fsSync.writeFileSync('/dev/usb/lp0', buf);
+      console.log('[PRINT] Ticket de prueba enviado con éxito y papel cortado (GS V 0).');
+      writeToLog('INFO', '[PRINT] Página de prueba impresa y cortada correctamente.');
+      resolve({ success: true });
+    } catch (err: any) {
+      console.error('[PRINT] Error en ticket de prueba:', err.message);
+      writeToLog('ERROR', `[PRINT] Error en página de prueba: ${err.message}`);
+      reject(new Error(err.message));
+    }
+  });
+});
+
+
