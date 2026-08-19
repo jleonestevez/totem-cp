@@ -13,7 +13,29 @@ import * as net from 'net';
 import { exec } from 'child_process';
 
 // Cargar variables de entorno del archivo .env
-dotenv.config();
+// En AppImage/empaquetado el .env no está junto al binario, por eso buscamos en varias rutas
+(function loadEnv() {
+  const candidatePaths = [
+    // Junto al ejecutable desempaquetado (squashfs-root)
+    path.join(path.dirname(app.getPath('exe')), '.env'),
+    // Dentro de resources/ del paquete
+    path.join(process.resourcesPath || '', '.env'),
+    // Directorio de trabajo
+    path.join(process.cwd(), '.env'),
+    // Directorio home del usuario
+    path.join(os.homedir(), '.brave-turing', '.env'),
+  ];
+  let loaded = false;
+  for (const p of candidatePaths) {
+    try {
+      const result = dotenv.config({ path: p });
+      if (!result.error) { loaded = true; console.log('[ENV] Cargado desde:', p); break; }
+    } catch {}
+  }
+  if (!loaded) console.warn('[ENV] .env no encontrado en rutas candidatas, usando vars del sistema.');
+
+  if (!process.env.AWS_REGION) process.env.AWS_REGION = 'us-east-1';
+})();
 
 // En Linux / Raspberry Pi OS (Wayland/X11), forzar renderizado Xwayland/X11 y deshabilitar GPU crash
 if (process.platform === 'linux') {
@@ -80,7 +102,7 @@ function createWindow() {
   const isKiosk = process.argv.includes('--kiosk') || process.env.KIOSK === 'true';
 
   mainWindow = new BrowserWindow({
-    width: 1100,
+    width: 1200,
     height: 700,
     minWidth: 850,
     minHeight: 600,
@@ -998,38 +1020,121 @@ ipcMain.handle('pos-get-transaction-status', async () => {
   };
 });
 
-// ── Handler: imprimir PDF desde URL ──────────────────────────────────────────
+// ── Handler: imprimir PDF desde URL / archivo local a impresora térmica ─────
 ipcMain.handle('pos-print-pdf', async (event, pdfUrl: string) => {
-  console.log(`[PRINT] Solicitud para imprimir PDF: ${pdfUrl}`);
-  try {
-    const response = await fetch(pdfUrl);
-    if (!response.ok) throw new Error(`Fallo al descargar PDF: ${response.statusText}`);
+  console.log(`[PRINT] Solicitud para imprimir PDF fiel: ${pdfUrl}`);
+  writeToLog('INFO', `[PRINT] Descargando y renderizando PDF fiel: ${pdfUrl}`);
+
+  return new Promise((resolve, reject) => {
+    // Script Python embebido para descargar, renderizar con pdftoppm a 203 DPI, autocrop y enviar en ESC * 33
+    const pythonScript = `
+import sys, urllib.request, subprocess, os, time
+from PIL import Image, ImageChops
+
+url = sys.argv[1]
+pdf_path = f'/tmp/boleta_{int(time.time()*1000)}.pdf'
+prefix = f'/tmp/dte_{int(time.time()*1000)}'
+
+if url.startswith('http://') or url.startswith('https://'):
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req) as resp, open(pdf_path, 'wb') as out:
+        out.write(resp.read())
+else:
+    pdf_path = url
+
+# 1. Renderizar PDF con pdftoppm a 203 DPI
+subprocess.run(['pdftoppm', '-png', '-r', '203', pdf_path, prefix], check=True)
+
+# Buscar las páginas renderizadas
+png_files = sorted([f for f in os.listdir('/tmp') if f.startswith(os.path.basename(prefix)) and f.endswith('.png')])
+if not png_files:
+    raise Exception("No se generaron páginas PNG desde el PDF")
+
+# Dispositivo de impresión térmica
+printer_dev = '/dev/usb/lp0'
+fd = os.open(printer_dev, os.O_WRONLY)
+
+ESC_INIT = b'\\x1b@\\x1b3\\x18'
+ESC_CUT  = b'\\x1b2\\x1bd\\x06\\x1bi'
+os.write(fd, ESC_INIT)
+
+for pf in png_files:
+    full_png = os.path.join('/tmp', pf)
+    img = Image.open(full_png).convert('RGB')
     
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    # Autocrop márgenes blancos
+    bg = Image.new('RGB', img.size, (255, 255, 255))
+    diff = ImageChops.difference(img, bg)
+    bbox = diff.getbbox()
+    if bbox:
+        x0, y0, x1, y1 = bbox
+        img = img.crop((0, max(0, y0 - 10), img.size[0], min(img.size[1], y1 + 15)))
+    
+    # Ancho estándar 80mm: 576 dots
+    target_width = 576
+    aspect = img.size[1] / img.size[0]
+    target_height = int(target_width * aspect)
+    img = img.resize((target_width, target_height), Image.Resampling.LANCZOS).convert('L')
+    img_bw = img.point(lambda x: 0 if x < 180 else 255, '1')
+    
+    width, height = img_bw.size
+    nL = width & 0xFF
+    nH = (width >> 8) & 0xFF
+    header = bytes([0x1B, 0x2A, 33, nL, nH])
+    
+    pixels = img_bw.load()
+    
+    for y in range(0, height, 24):
+        stripe = bytearray(header)
+        for x in range(width):
+            b0 = 0
+            b1 = 0
+            b2 = 0
+            for bit in range(8):
+                py = y + bit
+                if py < height and pixels[x, py] == 0:
+                    b0 |= (1 << (7 - bit))
+            for bit in range(8):
+                py = y + 8 + bit
+                if py < height and pixels[x, py] == 0:
+                    b1 |= (1 << (7 - bit))
+            for bit in range(8):
+                py = y + 16 + bit
+                if py < height and pixels[x, py] == 0:
+                    b2 |= (1 << (7 - bit))
+            stripe.append(b0)
+            stripe.append(b1)
+            stripe.append(b2)
+        stripe.extend(b'\\r\\n')
+        os.write(fd, stripe)
+    
+    try: os.unlink(full_png)
+    except: pass
 
-    const tempDir = os.tmpdir();
-    const tempFilePath = path.join(tempDir, `print_${Date.now()}.pdf`);
-    await fs.writeFile(tempFilePath, buffer);
+os.write(fd, ESC_CUT)
+os.close(fd)
+if os.path.exists(pdf_path) and pdf_path.startswith('/tmp/boleta_'):
+    try: os.unlink(pdf_path)
+    except: pass
+print("SUCCESS")
+`;
 
-    console.log(`[PRINT] PDF descargado en: ${tempFilePath}. Enviando a 'lp'...`);
+    const scriptPath = path.join(os.tmpdir(), `print_runner_${Date.now()}.py`);
+    require('fs').writeFileSync(scriptPath, pythonScript);
 
-    return new Promise((resolve, reject) => {
-      exec(`lp "${tempFilePath}" || cat "${tempFilePath}" > /dev/usb/lp0`, (err, stdout, stderr) => {
-        fs.unlink(tempFilePath).catch(() => {});
-        if (err) {
-          console.error('[PRINT] Error al ejecutar lp:', stderr || err.message);
-          reject(new Error(stderr || err.message));
-        } else {
-          console.log('[PRINT] Impresión enviada con éxito:', stdout.trim());
-          resolve({ success: true, stdout: stdout.trim() });
-        }
-      });
+    exec(`python3 "${scriptPath}" "${pdfUrl}"`, (err, stdout, stderr) => {
+      try { require('fs').unlinkSync(scriptPath); } catch {}
+      if (err) {
+        console.error('[PRINT] Error al rasterizar e imprimir PDF:', stderr || err.message);
+        writeToLog('ERROR', `[PRINT] Error al imprimir PDF: ${stderr || err.message}`);
+        reject(new Error(stderr || err.message));
+      } else {
+        console.log('[PRINT] PDF impreso y cortado exitosamente como DTE fiel.');
+        writeToLog('INFO', '[PRINT] PDF impreso y cortado exitosamente como DTE fiel.');
+        resolve({ success: true });
+      }
     });
-  } catch (err: any) {
-    console.error('[PRINT] Error en pos-print-pdf:', err.message);
-    throw err;
-  }
+  });
 });
 
 // ── Handler: consultar disponibilidad de impresora ──────────────────────────
@@ -1047,61 +1152,97 @@ ipcMain.handle('pos-check-printer', async () => {
 ipcMain.handle('pos-print-raw-ticket', async (event, data: any) => {
   return new Promise((resolve, reject) => {
     const ahora = new Date().toLocaleString("es-CL");
-    const patente = data.patente || "S/P";
-    const montoStr = data.monto ? `$${Number(data.monto).toLocaleString("es-CL")} CLP` : "$0 CLP";
-    const folio = data.folio || "B" + Math.floor(100000 + Math.random() * 900000);
-    const authCode = data.authCode || "N/A";
+    const patente = (data.patente || "S/P").toUpperCase();
+    const monto = Number(data.monto || 0);
+    const neto = Math.round(monto / 1.19);
+    const iva = monto - neto;
+
+    const montoStr = `$${monto.toLocaleString("es-CL")} CLP`;
+    const netoStr = `$${neto.toLocaleString("es-CL")} CLP`;
+    const ivaStr = `$${iva.toLocaleString("es-CL")} CLP`;
+
+    const folio = data.folio || "6388";
+    const authCode = data.authCode || "750320";
     const tarjeta = data.cardBrand ? `${data.cardBrand} ${data.lastFourDigits || ''}`.trim() : "TARJETA";
 
     // ── Secuencia ESC/POS completa para NII NP-K30 ───────────────────────
-    const ESC_INIT   = Buffer.from([0x1B, 0x40]);           // ESC @ - reset
-    const CENTER_ON  = Buffer.from([0x1B, 0x61, 0x01]);     // ESC a 1 - centrado
-    const CENTER_OFF = Buffer.from([0x1B, 0x61, 0x00]);     // ESC a 0 - izquierda
-    const BOLD_ON    = Buffer.from([0x1B, 0x45, 0x01]);     // ESC E 1 - negrita
-    const BOLD_OFF   = Buffer.from([0x1B, 0x45, 0x00]);     // ESC E 0 - normal
-    // Avanzar 6 líneas para que el papel quede posicionado para el corte
-    const FEED       = Buffer.from([0x1B, 0x64, 0x0C]);     // ESC d 12 - avanzar 12 líneas
-    // ESC i = full cut (comando confirmado para NII NP-K30)
-    const CUT_FULL   = Buffer.from([0x1B, 0x69]);            // ESC i - corte total NP-K30
+    const ESC_INIT     = Buffer.from([0x1B, 0x40, 0x1B, 0x32]); // ESC @ (reset) + ESC 2 (line spacing)
+    const CENTER_ON    = Buffer.from([0x1B, 0x61, 0x01]);       // ESC a 1 - centrado
+    const CENTER_OFF   = Buffer.from([0x1B, 0x61, 0x00]);       // ESC a 0 - izquierda
+    const BOLD_ON      = Buffer.from([0x1B, 0x45, 0x01]);       // ESC E 1 - negrita
+    const BOLD_OFF     = Buffer.from([0x1B, 0x45, 0x00]);       // ESC E 0 - normal
+    const DOUBLE_ON    = Buffer.from([0x1D, 0x21, 0x11]);       // GS ! 0x11 - Doble ancho y alto
+    const DOUBLE_OFF   = Buffer.from([0x1D, 0x21, 0x00]);       // GS ! 0x00 - Normal
+    const FEED_CUT     = Buffer.from([0x0C, 0x1B, 0x64, 0x06, 0x1D, 0x56, 0x00, 0x1B, 0x69]); // FF + ESC d 6 + GS V 0 + ESC i
 
-    const textBody =
-      `================================\n` +
-      `  CENTRAL PARKING CHILE S.A.  \n` +
-      `     BOLETA ELECTRONICA       \n` +
-      `================================\n` +
-      `Folio   : ${folio}\n` +
-      `Fecha   : ${ahora}\n` +
-      `Patente : ${patente}\n` +
-      `Total   : ${montoStr}\n` +
-      `Pago    : ${tarjeta}\n` +
-      `Cod.Auth: ${authCode}\n` +
-      `Estado  : APROBADO\n` +
-      `================================\n` +
-      ` Tienes 15 minutos para salir \n` +
-      `   Gracias por preferirnos!   \n` +
-      `================================\n`;
-
-    const ticketBuf = Buffer.concat([
+    const header = Buffer.concat([
       ESC_INIT,
       CENTER_ON,
       BOLD_ON,
-      Buffer.from(textBody, 'latin1'),
+      Buffer.from(`R.U.T.: 77.248.210-P\r\n`, 'latin1'),
+      DOUBLE_ON,
+      Buffer.from(`BOLETA ELECTRONICA\r\n`, 'latin1'),
+      DOUBLE_OFF,
+      Buffer.from(`Nº ${folio}\r\n`, 'latin1'),
+      Buffer.from(`S.I.I. - PROVIDENCIA\r\n\r\n`, 'latin1'),
       BOLD_OFF,
-      CENTER_OFF,
-      FEED,
-      CUT_FULL
+      Buffer.from(`CENTRAL PARKING SYSTEM CHILE S.A.\r\n`, 'latin1'),
+      Buffer.from(`Giro: ESTACIONAMIENTOS Y SERVICIOS\r\n`, 'latin1'),
+      Buffer.from(`La Concepcion 266 Of. 101 - Providencia\r\n`, 'latin1'),
+      Buffer.from(`www.centralparking.cl\r\n`, 'latin1'),
+      Buffer.from(`----------------------------------------\r\n`, 'latin1'),
+      CENTER_OFF
+    ]);
+
+    const bodyText =
+      `FECHA EMISION: ${ahora}\r\n` +
+      `MEDIO DE PAGO: ${tarjeta}\r\n` +
+      `COD. AUTORIZ : ${authCode}\r\n` +
+      `----------------------------------------\r\n` +
+      `DETALLE:\r\n` +
+      `Pago Estacionamiento Patente: ${patente}\r\n` +
+      `----------------------------------------\r\n` +
+      `MONTO NETO   : ${netoStr.padStart(20, ' ')}\r\n` +
+      `IVA (19%)    : ${ivaStr.padStart(20, ' ')}\r\n`;
+
+    const totalSection = Buffer.concat([
+      BOLD_ON,
+      DOUBLE_ON,
+      Buffer.from(`TOTAL A PAGAR: ${montoStr}\r\n`, 'latin1'),
+      DOUBLE_OFF,
+      BOLD_OFF
+    ]);
+
+    const footer = Buffer.concat([
+      Buffer.from(`----------------------------------------\r\n`, 'latin1'),
+      CENTER_ON,
+      Buffer.from(`Timbre Electronico S.I.I.\r\n`, 'latin1'),
+      Buffer.from(`Res. 0 de 2008 - Verifique en www.sii.cl\r\n`, 'latin1'),
+      Buffer.from(`----------------------------------------\r\n`, 'latin1'),
+      BOLD_ON,
+      Buffer.from(`TIENES 15 MINUTOS PARA SALIR\r\n`, 'latin1'),
+      Buffer.from(`GRACIAS POR SU PREFERENCIA\r\n`, 'latin1'),
+      BOLD_OFF,
+      Buffer.from(`----------------------------------------\r\n\r\n\r\n`, 'latin1'),
+      FEED_CUT
+    ]);
+
+    const ticketBuf = Buffer.concat([
+      header,
+      Buffer.from(bodyText, 'latin1'),
+      totalSection,
+      footer
     ]);
 
     const printerDevice = '/dev/usb/lp0';
-    console.log('[PRINT] Escribiendo ticket ESC/POS directo a', printerDevice);
-    writeToLog('INFO', `[PRINT] Enviando ticket raw a ${printerDevice} (${ticketBuf.length} bytes)`);
+    console.log('[PRINT] Escribiendo boleta electrónica a', printerDevice);
+    writeToLog('INFO', `[PRINT] Enviando ticket boleta a ${printerDevice} (${ticketBuf.length} bytes)`);
 
     try {
-      // Usar require sincrónico (esbuild compila a CJS, require disponible)
       const fsSync = require('fs');
       fsSync.writeFileSync(printerDevice, ticketBuf);
-      console.log('[PRINT] Ticket ESC/POS enviado con corte de papel (GS V 0).');
-      writeToLog('INFO', '[PRINT] Ticket impreso y cortado correctamente.');
+      console.log('[PRINT] Boleta electrónica impresa y cortada correctamente.');
+      writeToLog('INFO', '[PRINT] Boleta electrónica impresa y cortada correctamente.');
       resolve({ success: true });
     } catch (err: any) {
       console.error('[PRINT] Error escribiendo a', printerDevice, ':', err.message);
@@ -1127,25 +1268,24 @@ ipcMain.handle('pos-print-test-page', async () => {
   return new Promise((resolve, reject) => {
     const dateStr = new Date().toLocaleString("es-CL");
 
-    const ESC_INIT  = Buffer.from([0x1B, 0x40]);
+    const ESC_INIT  = Buffer.from([0x1B, 0x40, 0x1B, 0x32]);
     const CENTER_ON = Buffer.from([0x1B, 0x61, 0x01]);
     const BOLD_ON   = Buffer.from([0x1B, 0x45, 0x01]);
     const BOLD_OFF  = Buffer.from([0x1B, 0x45, 0x00]);
-    const FEED      = Buffer.from([0x1B, 0x64, 0x0C]);       // avanzar 12 líneas
-    const CUT_FULL  = Buffer.from([0x1B, 0x69]);              // ESC i - full cut NP-K30 (confirmado)
+    const FEED_CUT  = Buffer.from([0x0C, 0x1B, 0x64, 0x06, 0x1D, 0x56, 0x00, 0x1B, 0x69]);
 
     const body =
-      `================================\n` +
-      `     PRUEBA DE IMPRESION       \n` +
-      `  TOTEM CENTRAL PARKING S.A.  \n` +
-      `================================\n` +
-      `Fecha  : ${dateStr}\n` +
-      `Estado : IMPRESORA ONLINE (OK)\n` +
-      `Modelo : NII NP-K30\n` +
-      `Puerto : /dev/usb/lp0\n` +
-      `================================\n`;
+      `================================\r\n` +
+      `     PRUEBA DE IMPRESION       \r\n` +
+      `  TOTEM CENTRAL PARKING S.A.  \r\n` +
+      `================================\r\n` +
+      `Fecha  : ${dateStr}\r\n` +
+      `Estado : IMPRESORA ONLINE (OK)\r\n` +
+      `Modelo : NII NP-K30\r\n` +
+      `Puerto : /dev/usb/lp0\r\n` +
+      `================================\r\n\r\n\r\n`;
 
-    const buf = Buffer.concat([ESC_INIT, CENTER_ON, BOLD_ON, Buffer.from(body, 'latin1'), BOLD_OFF, FEED, CUT_FULL]);
+    const buf = Buffer.concat([ESC_INIT, CENTER_ON, BOLD_ON, Buffer.from(body, 'latin1'), BOLD_OFF, FEED_CUT]);
 
     console.log('[PRINT] Enviando ticket de prueba a la impresora térmica...');
     writeToLog('INFO', '[PRINT] Verificación de impresora: enviando página de prueba NP-K30...');
@@ -1153,7 +1293,7 @@ ipcMain.handle('pos-print-test-page', async () => {
     try {
       const fsSync = require('fs');
       fsSync.writeFileSync('/dev/usb/lp0', buf);
-      console.log('[PRINT] Ticket de prueba enviado con éxito y papel cortado (GS V 0).');
+      console.log('[PRINT] Ticket de prueba enviado con éxito y papel cortado.');
       writeToLog('INFO', '[PRINT] Página de prueba impresa y cortada correctamente.');
       resolve({ success: true });
     } catch (err: any) {

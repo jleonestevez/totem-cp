@@ -20,13 +20,11 @@ const AppContent = () => {
 
   return (
     <>
-      <HashRouter>
-        <Routes>
-          <Route path="/" element={<Index />} />
-          {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
-          <Route path="*" element={<NotFound />} />
-        </Routes>
-      </HashRouter>
+      <Routes>
+        <Route path="/" element={<Index />} />
+        {/* ADD ALL CUSTOM ROUTES ABOVE THE CATCH-ALL "*" ROUTE */}
+        <Route path="*" element={<NotFound />} />
+      </Routes>
       {isBlocked && <BlockedScreen />}
     </>
   );
@@ -38,7 +36,9 @@ const App = () => (
       <Toaster />
       <Sonner />
       <AuthProvider>
-        <AppContent />
+        <HashRouter>
+          <AppContent />
+        </HashRouter>
       </AuthProvider>
     </TooltipProvider>
   </QueryClientProvider>

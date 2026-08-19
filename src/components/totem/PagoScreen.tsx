@@ -49,6 +49,7 @@ type Props = {
   paymentId: number;
   patente: string;
   onSuccess: (posResult: PosResult) => void;
+  onReject?: (posResult?: PosResult) => void;
   onCancel: () => void;
 };
 
@@ -72,7 +73,7 @@ const STATUS_LABELS: Record<string, string> = {
 
 // ─── Componente ───────────────────────────────────────────────────────────────
 
-export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, onCancel }: Props) => {
+export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, onReject, onCancel }: Props) => {
   const [status, setStatus] = useState<TxStatus>("idle");
   const [posResult, setPosResult] = useState<PosResult | null>(null);
   const [terminalMsg, setTerminalMsg] = useState<string>("");
@@ -83,6 +84,7 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
   const unsubIntRef = useRef<(() => void) | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startedRef = useRef(false);
+  const rejectedReportedRef = useRef(false);
 
   // ─── Limpiar suscripciones y timers ───────────────────────────────────────
   const cleanup = useCallback(() => {
@@ -100,11 +102,16 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
     setTerminalMsg("");
     setErrorMsg("");
     setPosResult(null);
+    rejectedReportedRef.current = false;
 
     // ── Si el namespace pos no existe en electronAPI → POS desconectado ──────
     if (!api?.startCharge) {
       setStatus("disconnected");
       setErrorMsg("La interfaz del terminal POS no está disponible.");
+      if (!rejectedReportedRef.current) {
+        rejectedReportedRef.current = true;
+        onReject?.();
+      }
       return;
     }
 
@@ -123,6 +130,11 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
 
       if (s === "approved" && data.result) {
         setTimeout(() => onSuccess(data.result as PosResult), 1800);
+      } else if (["rejected", "timeout", "error", "cancelled"].includes(s)) {
+        if (!rejectedReportedRef.current) {
+          rejectedReportedRef.current = true;
+          onReject?.(data.result as PosResult);
+        }
       }
     });
 
@@ -154,8 +166,13 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
         setStatus("error");
         setErrorMsg(msg || "No se pudo iniciar la transacción.");
       }
+
+      if (!rejectedReportedRef.current) {
+        rejectedReportedRef.current = true;
+        onReject?.();
+      }
     }
-  }, [monto, patente, onSuccess]);
+  }, [monto, patente, onSuccess, onReject]);
 
   // ─── Cancelar la transacción ──────────────────────────────────────────────
   const handleCancel = useCallback(async () => {
@@ -167,15 +184,15 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
     onCancel();
   }, [cleanup, onCancel]);
 
-  // ─── Reintentar ───────────────────────────────────────────────────────────
+  // ─── Reintentar (vuelve al paso anterior) ──────────────────────────────────
   const handleRetry = useCallback(async () => {
     const api = (window as any).electronAPI?.pos;
     cleanup();
     try {
       if (api?.cancelTransaction) await api.cancelTransaction();
     } catch {}
-    startPosCharge();
-  }, [cleanup, startPosCharge]);
+    onCancel();
+  }, [cleanup, onCancel]);
 
   // ─── Montar: lanzar carga automáticamente ─────────────────────────────────
   useEffect(() => {

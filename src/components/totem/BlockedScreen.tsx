@@ -76,7 +76,7 @@ export const BlockedScreen = () => {
                   type={showPassword ? "text" : "password"}
                   name="password"
                   id="block-password"
-                  autocomplete="current-password"
+                  autoComplete="current-password"
                   required
                   placeholder="Contraseña"
                   value={password}

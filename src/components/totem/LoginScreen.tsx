@@ -1,11 +1,17 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { Mail, Lock, Eye, EyeOff, Loader2, Key } from "lucide-react";
 import { toast } from "sonner";
 
 export const LoginScreen = () => {
-  const { login } = useAuth();
-  const [email, setEmail] = useState("");
+  const { login, savedEmail } = useAuth();
+  const [email, setEmail] = useState(savedEmail || "");
+
+  useEffect(() => {
+    if (savedEmail && !email) {
+      setEmail(savedEmail);
+    }
+  }, [savedEmail]);
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -76,7 +82,7 @@ export const LoginScreen = () => {
                   type="email"
                   name="email"
                   id="email"
-                  autocomplete="username"
+                  autoComplete="username"
                   required
                   enterKeyHint="next"
                   placeholder="ejemplo@correo.com"
@@ -103,7 +109,7 @@ export const LoginScreen = () => {
                   type={showPassword ? "text" : "password"}
                   name="password"
                   id="current-password"
-                  autocomplete="current-password"
+                  autoComplete="current-password"
                   required
                   enterKeyHint="done"
                   placeholder="••••••"

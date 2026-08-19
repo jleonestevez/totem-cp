@@ -2,7 +2,7 @@ import { ReactNode, useState, useEffect, useRef } from "react";
 import { toast } from "@/hooks/use-toast";
 import { useAuth } from "@/context/AuthContext";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { LogOut, CreditCard, X, RefreshCw } from "lucide-react";
+import { LogOut, CreditCard, X, RefreshCw, Delete } from "lucide-react";
 import logo from "@/assets/central-parking-logo.png";
 
 type Props = { children: ReactNode; step: number };
@@ -27,6 +27,16 @@ export const TotemShell = ({ children, step }: Props) => {
   const [testError, setTestError] = useState<string>("");
   const [testElapsed, setTestElapsed] = useState<number>(0);
   const [testResult, setTestResult] = useState<any>(null);
+
+  // Mic test states
+  const [micTesting, setMicTesting] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micPeak, setMicPeak] = useState(0);
+  const [micDevices, setMicDevices] = useState<string[]>([]);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micAnalyserRef = useRef<AnalyserNode | null>(null);
+  const micAnimFrameRef = useRef<number | null>(null);
+  const micAudioCtxRef = useRef<AudioContext | null>(null);
 
   const testTimerRef = useRef<any>(null);
   const unsubTestRef = useRef<(() => void) | null>(null);
@@ -203,6 +213,12 @@ export const TotemShell = ({ children, step }: Props) => {
     }
   };
 
+  // Borrar el último dígito del PIN (misma mecánica que el teclado principal)
+  const handleKeypadBackspace = () => {
+    if (loginError) return;
+    setPasscode((prev) => prev.slice(0, -1));
+  };
+
   const getInitials = (name: string) => {
     return name
       .split(" ")
@@ -325,7 +341,17 @@ export const TotemShell = ({ children, step }: Props) => {
       {/* 🔐 MODAL DE LOGIN ADMINISTRADOR */}
       {showLogin && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-zinc-900/90 border border-white/15 backdrop-blur-xl rounded-[2.5rem] p-8 w-full max-w-[400px] shadow-[0_0_50px_rgba(0,0,0,0.5)] flex flex-col gap-5 text-white">
+          <div className="relative bg-zinc-900/90 border border-white/15 backdrop-blur-xl rounded-[2.5rem] p-8 w-full max-w-[400px] shadow-[0_0_50px_rgba(0,0,0,0.5)] flex flex-col gap-5 text-white">
+            <button
+              onClick={() => {
+                setShowLogin(false);
+                setPasscode("");
+              }}
+              className="absolute top-4 right-4 h-8 w-8 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center border border-white/5 text-white/60 transition text-sm"
+              aria-label="Cerrar acceso administrador"
+            >
+              <X className="h-4 w-4" />
+            </button>
             <div className="text-center">
               <span className="text-4xl">🔐</span>
               <h2 className="text-xl font-black mt-2 tracking-tight">Acceso Administrador</h2>
@@ -385,13 +411,12 @@ export const TotemShell = ({ children, step }: Props) => {
                 0
               </button>
               <button
-                onClick={() => {
-                  setShowLogin(false);
-                  setPasscode("");
-                }}
-                className="w-16 h-16 rounded-full bg-white/5 hover:bg-white/10 text-white/50 font-bold text-[10px] transition flex items-center justify-center uppercase tracking-wider border border-white/5"
+                onClick={handleKeypadBackspace}
+                disabled={loginError}
+                className="w-16 h-16 rounded-full bg-white/5 hover:bg-white/10 active:bg-red-500/20 text-red-400 transition flex items-center justify-center border border-white/5"
+                aria-label="Borrar último dígito"
               >
-                Salir
+                <Delete className="h-5 w-5" />
               </button>
             </div>
           </div>
@@ -537,7 +562,149 @@ export const TotemShell = ({ children, step }: Props) => {
               )}
             </div>
 
-            {/* 3. Pruebas de Sistema */}
+            {/* 3. Prueba de Micrófono */}
+            <div className="bg-white/5 border border-white/5 rounded-2xl p-5 flex flex-col gap-3">
+              <h3 className="font-bold text-sm text-white/70 flex items-center gap-1.5 uppercase tracking-wider">
+                🎤 Prueba de Micrófono
+              </h3>
+
+              {micDevices.length > 0 && (
+                <div className="text-[10px] text-white/40 font-mono bg-black/30 px-3 py-1.5 rounded-lg border border-white/5 truncate">
+                  {micDevices[0]}
+                </div>
+              )}
+
+              {/* Medidor de nivel visual */}
+              {micTesting && (
+                <div className="flex flex-col gap-2">
+                  {/* Barra principal RMS */}
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-white/40 w-8">RMS</span>
+                    <div className="flex-1 h-5 bg-black/50 rounded-full overflow-hidden border border-white/10 relative">
+                      <div
+                        className="h-full rounded-full transition-all duration-75"
+                        style={{
+                          width: `${Math.min(micLevel * 100, 100)}%`,
+                          background: micLevel > 0.7
+                            ? 'linear-gradient(90deg, #22c55e, #f59e0b, #ef4444)'
+                            : micLevel > 0.3
+                            ? 'linear-gradient(90deg, #22c55e, #f59e0b)'
+                            : '#22c55e'
+                        }}
+                      />
+                    </div>
+                    <span className="text-[10px] font-mono text-white/60 w-8 text-right">
+                      {Math.round(micLevel * 100)}%
+                    </span>
+                  </div>
+
+                  {/* Barra de pico */}
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-white/40 w-8">PICO</span>
+                    <div className="flex-1 h-5 bg-black/50 rounded-full overflow-hidden border border-white/10">
+                      <div
+                        className="h-full bg-amber-400/80 rounded-full transition-all duration-200"
+                        style={{ width: `${Math.min(micPeak * 100, 100)}%` }}
+                      />
+                    </div>
+                    <span className="text-[10px] font-mono text-white/60 w-8 text-right">
+                      {Math.round(micPeak * 100)}%
+                    </span>
+                  </div>
+
+                  {/* Barras tipo VU-meter */}
+                  <div className="flex gap-0.5 h-8 items-end mt-1">
+                    {Array.from({ length: 24 }).map((_, i) => {
+                      const threshold = (i + 1) / 24;
+                      const active = micLevel >= threshold;
+                      const color = i < 16 ? '#22c55e' : i < 20 ? '#f59e0b' : '#ef4444';
+                      return (
+                        <div
+                          key={i}
+                          className="flex-1 rounded-sm transition-all duration-75"
+                          style={{
+                            height: `${40 + i * 2.5}%`,
+                            background: active ? color : 'rgba(255,255,255,0.08)',
+                            opacity: active ? 1 : 0.4
+                          }}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  <p className="text-[10px] text-white/30 text-center animate-pulse">
+                    {micLevel > 0.05 ? '🔊 Audio detectado' : '🔇 Sin señal de audio — habla o acerca el micrófono'}
+                  </p>
+                </div>
+              )}
+
+              <button
+                onClick={async () => {
+                  if (micTesting) {
+                    // Detener
+                    if (micAnimFrameRef.current) cancelAnimationFrame(micAnimFrameRef.current);
+                    if (micStreamRef.current) micStreamRef.current.getTracks().forEach(t => t.stop());
+                    if (micAudioCtxRef.current) micAudioCtxRef.current.close().catch(() => {});
+                    micStreamRef.current = null;
+                    micAudioCtxRef.current = null;
+                    micAnalyserRef.current = null;
+                    setMicTesting(false);
+                    setMicLevel(0);
+                    setMicPeak(0);
+                    return;
+                  }
+                  // Iniciar
+                  try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                    micStreamRef.current = stream;
+
+                    // Listar dispositivos
+                    const devices = await navigator.mediaDevices.enumerateDevices();
+                    const audioInputs = devices.filter(d => d.kind === 'audioinput').map(d => d.label || 'Micrófono sin nombre');
+                    setMicDevices(audioInputs);
+
+                    const ctx = new AudioContext();
+                    micAudioCtxRef.current = ctx;
+                    const source = ctx.createMediaStreamSource(stream);
+                    const analyser = ctx.createAnalyser();
+                    analyser.fftSize = 256;
+                    analyser.smoothingTimeConstant = 0.5;
+                    source.connect(analyser);
+                    micAnalyserRef.current = analyser;
+
+                    setMicTesting(true);
+                    let peak = 0;
+
+                    const tick = () => {
+                      if (!micAnalyserRef.current) return;
+                      const buf = new Uint8Array(analyser.frequencyBinCount);
+                      analyser.getByteFrequencyData(buf);
+                      const rms = Math.sqrt(buf.reduce((s, v) => s + (v / 255) ** 2, 0) / buf.length);
+                      const normalized = Math.min(rms * 3, 1); // amplificar
+                      peak = Math.max(peak * 0.98, normalized);
+                      setMicLevel(normalized);
+                      setMicPeak(peak);
+                      micAnimFrameRef.current = requestAnimationFrame(tick);
+                    };
+                    tick();
+
+                    toast({ title: "Micrófono Activo 🎤", description: "Capturando audio en tiempo real." });
+                  } catch (err: any) {
+                    toast({ title: "Error de Micrófono", description: err.message || "No se pudo acceder al micrófono.", variant: "destructive" });
+                  }
+                }}
+                className={[
+                  "w-full py-3.5 rounded-xl font-bold text-xs transition flex items-center justify-center gap-1.5 border",
+                  micTesting
+                    ? "bg-red-500/20 text-red-300 border-red-500/30 hover:bg-red-500 hover:text-white"
+                    : "bg-violet-500/20 text-violet-300 border-violet-500/30 hover:bg-violet-500 hover:text-white"
+                ].join(' ')}
+              >
+                {micTesting ? '⏹ Detener Prueba' : '🎤 Probar Micrófono'}
+              </button>
+            </div>
+
+            {/* 4. Pruebas de Sistema */}
             <div className="bg-white/5 border border-white/5 rounded-2xl p-5 flex flex-col gap-3">
               <h3 className="font-bold text-sm text-white/70 flex items-center gap-1.5 uppercase tracking-wider">
                 🧪 Simulación y Pruebas
@@ -568,7 +735,28 @@ export const TotemShell = ({ children, step }: Props) => {
                 }}
                 className="w-full py-3.5 rounded-xl font-bold text-xs bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500 hover:text-black transition flex items-center justify-center gap-1.5"
               >
-                🖨️ Probar Impresora Térmica
+                🖨️ Test Hardware Impresora
+              </button>
+
+              <button
+                onClick={async () => {
+                  const api = (window as any).electronAPI?.pos;
+                  if (!api?.printPdf) {
+                    toast({ title: "Modo Navegador", description: "API de impresión no disponible en entorno web." });
+                    return;
+                  }
+                  const pdfUrl = "https://dev.siga-cps.cl/app/storage/uploads/pagos_movimientos/boleta_2026_08_19_09_57_20.pdf";
+                  toast({ title: "Renderizando PDF...", description: "Descargando e imprimiendo boleta DTE fiel." });
+                  try {
+                    await api.printPdf(pdfUrl);
+                    toast({ title: "Boleta DTE Impresa 🖨️", description: "PDF oficial renderizado e impreso con éxito." });
+                  } catch (err: any) {
+                    toast({ title: "Error al Imprimir", description: err.message || "Error desconocido", variant: "destructive" });
+                  }
+                }}
+                className="w-full py-3.5 rounded-xl font-bold text-xs bg-primary/20 text-primary border border-primary/30 hover:bg-primary hover:text-black transition flex items-center justify-center gap-1.5"
+              >
+                🧾 Imprimir Boleta Fiel desde PDF
               </button>
 
               <button

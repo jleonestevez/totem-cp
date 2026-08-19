@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Delete, Search, Mic, MicOff } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
+import { parsePatente, transcriptToPatente } from "@/lib/patente";
 
 type Props = {
   value: string;
@@ -19,57 +20,6 @@ const ROW_LETTERS = [
   ["U","V","W","X","Y","Z"],
 ];
 const ROW_NUMBERS = ["1","2","3","4","5","6","7","8","9","0"];
-
-const NOISE_WORDS = new Set([
-  "mi", "mis", "el", "la", "los", "las", "un", "una", "es", "son", 
-  "patente", "patentes", "vehiculo", "vehículo", "auto", "autos", 
-  "coche", "carro", "tótem", "totem", "buscar", "busco", "ingresar", 
-  "ingresa", "ingreso", "hola", "buenos", "días", "dias", "tardes", 
-  "noches", "por", "favor", "del", "para", "con", "que"
-]);
-
-const SPOKEN_WORDS_TO_CHAR: Record<string, string> = {
-  // Números
-  cero: "0", uno: "1", dos: "2", tres: "3", cuatro: "4",
-  cinco: "5", seis: "6", siete: "7", ocho: "8", nueve: "9",
-  // NATO Phonetic Alphabet
-  alfa: "A", bravo: "B", charlie: "C", delta: "D", echo: "E",
-  foxtrot: "F", golf: "G", hotel: "H", india: "I", juliet: "J",
-  kilo: "K", lima: "L", mike: "M", november: "N", oscar: "O",
-  papa: "P", quebec: "Q", romeo: "R", sierra: "S", tango: "T",
-  uniform: "U", victor: "V", whiskey: "W", xray: "X", yankee: "Y", zulu: "Z",
-  // Abecedario en Español (Pronunciación nativa)
-  be: "B", ce: "C", de: "D", efe: "F", ge: "G", hache: "H",
-  jota: "J", ka: "K", ele: "L", eme: "M", ene: "N", pe: "P",
-  cu: "Q", ere: "R", erre: "R", ese: "S", te: "T", ve: "V", uve: "V",
-  dobleve: "W", equis: "X", ye: "Y", igriega: "Y", zeta: "Z"
-};
-
-const transcriptToPatente = (raw: string): string => {
-  let lower = raw.toLowerCase().trim();
-  
-  // Normalizar letras compuestas españolas
-  lower = lower.replace(/doble\s+ve|uve\s+doble/g, "dobleve");
-  lower = lower.replace(/i\s+griega/g, "igriega");
-
-  const tokens = lower.split(/[\s,.-]+/).filter(Boolean);
-  let out = "";
-  
-  for (const t of tokens) {
-    // Filtrar palabras de ruido o ambientales
-    if (NOISE_WORDS.has(t)) {
-      continue;
-    }
-    
-    if (SPOKEN_WORDS_TO_CHAR[t]) {
-      out += SPOKEN_WORDS_TO_CHAR[t];
-    } else {
-      out += t.replace(/[^a-z0-9]/g, "");
-    }
-  }
-  
-  return out.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
-};
 
 export const PatenteKeypad = ({ value, onChange, onSubmit, error, isLoading = false }: Props) => {
   const [listening, setListening] = useState(false);
@@ -100,9 +50,18 @@ export const PatenteKeypad = ({ value, onChange, onSubmit, error, isLoading = fa
     rec.onresult = (event: any) => {
       const alts = event.results[0];
       let best = "";
+      let bestScore = -1;
       for (let i = 0; i < alts.length; i++) {
-        const parsed = transcriptToPatente(alts[i].transcript);
-        if (parsed.length > best.length) best = parsed;
+        const parsed = parsePatente(alts[i].transcript);
+        // Elegir por score del parser (favorece patentes que encajan en una
+        // plantilla válida); desempate por longitud de patente reconocida.
+        if (
+          parsed.score > bestScore ||
+          (parsed.score === bestScore && parsed.patente.length > best.length)
+        ) {
+          bestScore = parsed.score;
+          best = parsed.patente;
+        }
       }
       if (best) {
         onChange(best);

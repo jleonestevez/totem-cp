@@ -13,11 +13,12 @@ type Props = {
   metodo: string;
   posResult?: PosResult;
   ticketUrl?: string | null;
+  folio?: string | null;
   onReset: () => void;
 };
 
-export const Boleta = ({ vehicle, minutos, monto, metodo, posResult, ticketUrl, onReset }: Props) => {
-  const folio = "B" + Math.floor(100000 + Math.random() * 900000);
+export const Boleta = ({ vehicle, minutos, monto, metodo, posResult, ticketUrl, folio: propFolio, onReset }: Props) => {
+  const folio = propFolio || "B" + Math.floor(100000 + Math.random() * 900000);
   const ahora = new Date();
   const salidaLimite = new Date(Date.now() + 15 * 60_000);
 
@@ -44,43 +45,30 @@ export const Boleta = ({ vehicle, minutos, monto, metodo, posResult, ticketUrl, 
     check();
   }, []);
 
-  // 2. Impresión automática si hay impresora detectada
+  // 2. Impresión automática si hay impresora detectada (EXCLUSIVAMENTE el PDF oficial del servicio)
   useEffect(() => {
     if (hasPrinter === true && !printedRef.current) {
-      printedRef.current = true;
+      if (ticketUrl) {
+        printedRef.current = true;
 
-      const triggerPrint = async () => {
-        const api = (window as any).electronAPI?.pos;
-        let printed = false;
-
-        if (ticketUrl && api?.printPdf) {
-          try {
-            await api.printPdf(ticketUrl);
-            printed = true;
-          } catch (err) {
-            console.error("[Boleta] Error en impresión automática PDF, usando fallback ESC/POS:", err);
+        const triggerPrint = async () => {
+          const api = (window as any).electronAPI?.pos;
+          if (api?.printPdf) {
+            try {
+              console.log("[Boleta] Imprimiendo PDF oficial retornado por el servicio:", ticketUrl);
+              await api.printPdf(ticketUrl);
+            } catch (pdfErr) {
+              console.error("[Boleta] Error al imprimir PDF oficial:", pdfErr);
+            }
           }
-        }
+        };
 
-        if (!printed && api?.printRawTicket) {
-          try {
-            await api.printRawTicket({
-              patente: vehicle.patente,
-              monto: monto,
-              folio: folio,
-              authCode: posResult?.authorizationCode,
-              cardBrand: posResult?.cardBrand,
-              lastFourDigits: posResult?.lastFourDigits,
-            });
-          } catch (rawErr) {
-            console.error("[Boleta] Error en impresión raw ticket:", rawErr);
-          }
-        }
-      };
-
-      triggerPrint();
+        triggerPrint();
+      } else {
+        console.warn("[Boleta] No se recibió URL de PDF en la respuesta del servicio. No se emite impresión manual/falsa.");
+      }
     }
-  }, [hasPrinter, ticketUrl, vehicle, monto, folio, posResult]);
+  }, [hasPrinter, ticketUrl]);
 
   // 3. Conteo regresivo para volver al inicio automáticamente cuando hay impresora
   useEffect(() => {
@@ -104,13 +92,12 @@ export const Boleta = ({ vehicle, minutos, monto, metodo, posResult, ticketUrl, 
     if (ticketUrl && api?.printPdf) {
       try {
         await api.printPdf(ticketUrl);
+        return;
       } catch (err) {
-        console.error("[Boleta] Error al imprimir PDF remoto:", err);
-        window.print();
+        console.error("[Boleta] Error al imprimir PDF oficial:", err);
       }
-    } else {
-      window.print();
     }
+    window.print();
   };
 
   // 🖨️ SI LA IMPRESORA ESTÁ DETECTADA: Pantalla limpia de éxito e impresión automática sin boleta en pantalla
