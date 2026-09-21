@@ -23,6 +23,7 @@ import { exec } from 'child_process';
     // Directorio de trabajo
     path.join(process.cwd(), '.env'),
     // Directorio home del usuario
+    path.join(os.homedir(), '.central-parking-totem', '.env'),
     path.join(os.homedir(), '.brave-turing', '.env'),
   ];
   let loaded = false;
@@ -48,8 +49,8 @@ if (process.platform === 'linux') {
   app.commandLine.appendSwitch('no-sandbox');
 }
 
-// ── SISTEMA DE LOGGING EN DIRECTORIO OCULTO (~/.brave-turing/logs) ────────────
-const LOG_DIR = path.join(os.homedir(), '.brave-turing', 'logs');
+// ── SISTEMA DE LOGGING EN DIRECTORIO OCULTO (~/.central-parking-totem/logs) ────────────
+const LOG_DIR = path.join(os.homedir(), '.central-parking-totem', 'logs');
 
 async function ensureLogDir() {
   try {
@@ -99,16 +100,22 @@ process.on('unhandledRejection', (reason) => {
 let mainWindow: BrowserWindow | null = null;
 
 function createWindow() {
-  const isKiosk = process.argv.includes('--kiosk') || process.env.KIOSK === 'true';
+  const isKiosk = !process.argv.includes('--no-kiosk') && (
+    process.argv.includes('--kiosk') || 
+    process.env.KIOSK === 'true' || 
+    (app.isPackaged && process.platform === 'linux')
+  );
 
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 700,
     minWidth: 850,
     minHeight: 600,
+    fullscreen: isKiosk,
     frame: !isKiosk, // Ocultar marco en modo kiosko
     kiosk: isKiosk, // Activar modo kiosko de Electron
     autoHideMenuBar: isKiosk,
+    alwaysOnTop: isKiosk,
     backgroundColor: '#0c0f16', // Evita destello blanco al cargar
     show: true, // Mostrar la ventana inmediatamente para evitar que quede oculta en Linux/Wayland
     webPreferences: {
@@ -147,12 +154,14 @@ function createWindow() {
 
   if (isKiosk) {
     mainWindow.setKiosk(true);
+    mainWindow.setFullScreen(true);
   }
 
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
     if (isKiosk) {
       mainWindow?.setKiosk(true);
+      mainWindow?.setFullScreen(true);
     }
   });
 
@@ -780,6 +789,9 @@ function mapKlapResponse(klap: any): Record<string, unknown> {
     cardBrand:           klap.CARD_BRAND || '',
     operationNumber:     klap.PARTNER_CODE || '',
     ticketNumber:        klap.MC_CODE || '',
+    codeKlap:            klap.MC_CODE || '',
+    rawLastFourDigits:   klap.LAST_4_DIGITS || '',
+    raw:                 klap,
     accountingDate:      '',
     realDate:            '',
     realTime:            '',
@@ -875,6 +887,21 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
     await closePort();
     
     await new Promise<void>((resolve, reject) => {
+      let isSettled = false;
+      const safeResolve = () => {
+        if (!isSettled) {
+          isSettled = true;
+          resolve();
+        }
+      };
+      const safeReject = (err: Error) => {
+        if (!isSettled) {
+          isSettled = true;
+          try { activeSocket?.destroy(); } catch {}
+          reject(err);
+        }
+      };
+
       activeSocket = net.createConnection({ port: POS_PORT, host }, () => {
         console.log(`[POS TCP] Conectado para iniciar pago en ${host}:${POS_PORT}`);
         const payload = {
@@ -885,22 +912,29 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
         activeSocket?.write(JSON.stringify(payload) + '\n');
       });
 
+      activeSocket.setTimeout(5000);
+
+      activeSocket.once('timeout', () => {
+        console.error('[POS TCP] Timeout esperando respuesta de inicio de pago del Bridge (5s)');
+        safeReject(new Error('Timeout de respuesta del terminal POS Bridge (5s)'));
+      });
+
       activeSocket.once('data', (chunk) => {
         try {
           const res = JSON.parse(chunk.toString().trim());
           if (res && res.RESULT_CODE === '00') {
             console.log('[POS TCP] Comando PAY aceptado por el Bridge');
-            resolve();
+            safeResolve();
           } else {
-            reject(new Error(res.RESULT_MESSAGE || 'Rechazado al iniciar'));
+            safeReject(new Error(res.RESULT_MESSAGE || 'Rechazado al iniciar'));
           }
         } catch (e) {
-          reject(new Error('Respuesta inválida al iniciar'));
+          safeReject(new Error('Respuesta inválida al iniciar'));
         }
       });
 
       activeSocket.once('error', (err) => {
-        reject(err);
+        safeReject(err);
       });
     });
 
@@ -924,6 +958,11 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
         pollSocket.write(JSON.stringify({ cmd: 'POLL_STATUS' }) + '\n');
       });
 
+      pollSocket.setTimeout(2500);
+      pollSocket.once('timeout', () => {
+        pollSocket.destroy();
+      });
+
       pollSocket.once('data', (chunk) => {
         pollSocket.destroy();
         try {
@@ -931,6 +970,7 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
           
           if (response && response.status) {
             const status = response.status;
+            console.log('[POS TCP] Respuesta cruda recibida de POLL_STATUS:', JSON.stringify(response, null, 2));
             
             // Si el estado cambió en el bridge, actualizar en Electron
             if (status !== 'idle' && status !== 'waiting') {
@@ -938,27 +978,29 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
               if (posPollInterval) { clearInterval(posPollInterval); posPollInterval = null; }
               if (posResponseTimer) { clearTimeout(posResponseTimer); posResponseTimer = null; }
 
+              console.log('[POS TCP] Objeto result del POS:', JSON.stringify(response.result, null, 2));
               const result = response.result ? mapKlapResponse(response.result) : null;
+              console.log('[POS TCP] Resultado mapeado para frontend:', JSON.stringify(result, null, 2));
               posTransaction!.result = result;
 
               if (status === 'approved') {
                 posTransaction!.status = 'approved';
                 emitTxUpdate('approved');
-                console.log('[POS TCP] ✅ Transacción APROBADA (via polling)');
+                console.log('[POS TCP] ✅ Transacción APROBADA (via polling):', JSON.stringify({ status, result }, null, 2));
               } else if (status === 'cancelled') {
                 posTransaction!.status = 'cancelled';
                 emitTxUpdate('cancelled', { message: 'Transacción cancelada por el usuario.' });
-                console.warn('[POS TCP] 🚫 Transacción CANCELADA (via polling)');
+                console.warn('[POS TCP] 🚫 Transacción CANCELADA (via polling):', JSON.stringify({ status, result }, null, 2));
               } else {
                 posTransaction!.status = 'rejected';
                 emitTxUpdate('rejected', { message: response.result?.RESULT_MESSAGE || 'Transacción rechazada o fallida' });
-                console.warn(`[POS TCP] ❌ Transacción RECHAZADA (via polling)`);
+                console.warn('[POS TCP] ❌ Transacción RECHAZADA (via polling):', JSON.stringify({ status, result }, null, 2));
               }
               clearTransaction();
             }
           }
         } catch (e: any) {
-          console.error('[POS TCP] Error procesando JSON de polling:', e.message);
+          console.error('[POS TCP] Error procesando JSON de polling:', e.message, 'Chunk recibido:', chunk.toString());
         }
       });
 
@@ -1018,6 +1060,90 @@ ipcMain.handle('pos-get-transaction-status', async () => {
     active: posTransaction !== null,
     transaction: posTransaction,
   };
+});
+
+// ── Handler: consultar historial de transacciones (GET_HISTORY) ──────────────
+ipcMain.handle('pos-get-history', async () => {
+  const host = process.env.POS_HOST || '127.0.0.1';
+  return new Promise((resolve) => {
+    let socket: net.Socket | null = null;
+    let isSettled = false;
+
+    const safeResolve = (val: any) => {
+      if (!isSettled) {
+        isSettled = true;
+        try { socket?.destroy(); } catch {}
+        resolve(val);
+      }
+    };
+
+    try {
+      socket = net.createConnection({ port: POS_PORT, host }, () => {
+        console.log(`[POS TCP] Enviando comando GET_HISTORY a ${host}:${POS_PORT}`);
+        socket?.write(JSON.stringify({ cmd: 'GET_HISTORY' }) + '\n');
+      });
+
+      socket.setTimeout(4000);
+
+      socket.once('timeout', () => {
+        console.warn('[POS TCP] Timeout esperando respuesta de GET_HISTORY (4s)');
+        safeResolve({ RESULT_CODE: '99', count: 0, history: [] });
+      });
+
+      let buffer = '';
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString();
+        try {
+          const data = JSON.parse(buffer.trim());
+          console.log('[POS TCP] Historial recibido del Bridge:', JSON.stringify(data, null, 2));
+          if (data && Array.isArray(data.history)) {
+            data.history = data.history.map((entry: any) => {
+              if (entry && entry.result) {
+                return {
+                  ...entry,
+                  mappedResult: mapKlapResponse(entry.result)
+                };
+              }
+              return entry;
+            });
+          }
+          safeResolve(data);
+        } catch {
+          // Buffer incompleto, esperar siguiente chunk
+        }
+      });
+
+      socket.once('error', (err) => {
+        console.error('[POS TCP] Error en conexión para GET_HISTORY:', err.message);
+        safeResolve({ RESULT_CODE: '99', error: err.message, count: 0, history: [] });
+      });
+
+      socket.once('close', () => {
+        if (!isSettled) {
+          try {
+            const data = JSON.parse(buffer.trim());
+            if (data && Array.isArray(data.history)) {
+              data.history = data.history.map((entry: any) => {
+                if (entry && entry.result) {
+                  return {
+                    ...entry,
+                    mappedResult: mapKlapResponse(entry.result)
+                  };
+                }
+                return entry;
+              });
+            }
+            safeResolve(data);
+          } catch {
+            safeResolve({ RESULT_CODE: '99', count: 0, history: [] });
+          }
+        }
+      });
+    } catch (err: any) {
+      console.error('[POS TCP] Excepción al enviar GET_HISTORY:', err.message);
+      safeResolve({ RESULT_CODE: '99', error: err.message, count: 0, history: [] });
+    }
+  });
 });
 
 // ── Handler: imprimir PDF desde URL / archivo local a impresora térmica ─────

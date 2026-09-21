@@ -552,7 +552,7 @@ export const TotemShell = ({ children, step }: Props) => {
                       <span>Host: {sysMetrics.os?.hostname}</span>
                     </div>
                     <div className="text-[10px] text-primary/80 font-mono mt-1 bg-black/40 px-2.5 py-1 rounded-md border border-white/5 truncate flex items-center justify-between">
-                      <span>📂 Logs: ~/.brave-turing/logs/app.log</span>
+                      <span>📂 Logs: ~/.central-parking-totem/logs/app.log</span>
                       <span className="text-[9px] text-white/40">Activo (REQ/RES)</span>
                     </div>
                   </div>

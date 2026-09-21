@@ -23,7 +23,7 @@ export const Boleta = ({ vehicle, minutos, monto, metodo, posResult, ticketUrl, 
   const salidaLimite = new Date(Date.now() + 15 * 60_000);
 
   const [hasPrinter, setHasPrinter] = useState<boolean | null>(null);
-  const [countdown, setCountdown] = useState(8);
+  const [countdown, setCountdown] = useState(2);
   const printedRef = useRef(false);
 
   // 1. Verificar si hay impresora física disponible
@@ -70,22 +70,25 @@ export const Boleta = ({ vehicle, minutos, monto, metodo, posResult, ticketUrl, 
     }
   }, [hasPrinter, ticketUrl]);
 
-  // 3. Conteo regresivo para volver al inicio automáticamente cuando hay impresora
+  const onResetRef = useRef(onReset);
   useEffect(() => {
-    if (hasPrinter === true) {
-      const timer = setInterval(() => {
-        setCountdown((prev) => {
-          if (prev <= 1) {
-            clearInterval(timer);
-            onReset();
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-      return () => clearInterval(timer);
-    }
-  }, [hasPrinter, onReset]);
+    onResetRef.current = onReset;
+  }, [onReset]);
+
+  // 3. Conteo regresivo para volver al inicio automáticamente (3 segundos)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          clearInterval(timer);
+          onResetRef.current();
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   const handleManualPrint = async () => {
     const api = (window as any).electronAPI?.pos;

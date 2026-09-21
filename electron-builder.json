@@ -1,6 +1,6 @@
 {
-  "appId": "com.antigravity.braveturing",
-  "productName": "BraveTuring",
+  "appId": "com.centralparking.totem",
+  "productName": "CentralParkingTotem",
   "npmRebuild": false,
   "directories": {
     "output": "dist/pack"

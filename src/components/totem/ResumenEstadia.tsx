@@ -1,6 +1,6 @@
 import { Vehicle } from "@/data/vehicles";
 import { Button } from "@/components/ui/button";
-import { Car, Clock, MapPin, ArrowLeft, CreditCard, Camera } from "lucide-react";
+import { Car, Clock, MapPin, ArrowLeft, CreditCard, Camera, Loader2 } from "lucide-react";
 import { calcularMinutos, calcularMonto, formatCLP, formatDuracion, TARIFA } from "@/lib/tarifa";
 import capturaIngreso from "@/assets/captura-ingreso.jpg";
 
@@ -12,9 +12,10 @@ type Props = {
   apiMinutos?: number;
   apiObservation?: string;
   vehicleImage?: string;
+  isVerifying?: boolean;
 };
 
-export const ResumenEstadia = ({ vehicle, onBack, onPay, apiMonto, apiMinutos, apiObservation, vehicleImage }: Props) => {
+export const ResumenEstadia = ({ vehicle, onBack, onPay, apiMonto, apiMinutos, apiObservation, vehicleImage, isVerifying }: Props) => {
   const minutos = apiMinutos !== undefined ? apiMinutos : calcularMinutos(vehicle.ingreso);
   const monto = apiMonto !== undefined ? apiMonto : calcularMonto(minutos);
 
@@ -135,11 +136,21 @@ export const ResumenEstadia = ({ vehicle, onBack, onPay, apiMonto, apiMinutos, a
         </Button>
         <Button
           size="lg"
+          disabled={isVerifying}
           onClick={() => onPay({ minutos, monto })}
-          className="col-span-2 h-11 md:h-13 bg-primary text-primary-foreground hover:bg-primary/90 font-black text-base shadow-[var(--shadow-yellow)]"
+          className="col-span-2 h-11 md:h-13 bg-primary text-primary-foreground hover:bg-primary/90 font-black text-base shadow-[var(--shadow-yellow)] disabled:opacity-60"
         >
-          <CreditCard className="h-5 w-5 mr-2" />
-          Pagar {formatCLP(monto)}
+          {isVerifying ? (
+            <>
+              <Loader2 className="h-5 w-5 mr-2 animate-spin" />
+              Verificando pago...
+            </>
+          ) : (
+            <>
+              <CreditCard className="h-5 w-5 mr-2" />
+              Pagar {formatCLP(monto)}
+            </>
+          )}
         </Button>
       </div>
     </div>

@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { formatCLP } from "@/lib/tarifa";
+import { checkPosHistory } from "@/lib/posHistory";
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 
@@ -38,6 +39,9 @@ export type PosResult = {
   cardType?: string;
   cardBrand?: string;
   operationNumber?: string;
+  codeKlap?: string;
+  rawLastFourDigits?: string;
+  raw?: Record<string, any>;
   accountingDate?: string;
   realDate?: string;
   realTime?: string;
@@ -48,9 +52,11 @@ type Props = {
   monto: number;
   paymentId: number;
   patente: string;
+  initialPartnerCode?: string;
   onSuccess: (posResult: PosResult) => void;
   onReject?: (posResult?: PosResult) => void;
   onCancel: () => void;
+  onPartnerCodeGenerated?: (code: string) => void;
 };
 
 // ─── Constante de tiempo máximo de espera (segundos) ─────────────────────────
@@ -59,10 +65,10 @@ const MAX_WAIT_S = 90;
 // ─── Mensajes por estado ─────────────────────────────────────────────────────
 const STATUS_LABELS: Record<string, string> = {
   idle: "Preparando…",
-  connecting: "Conectando con el terminal…",
-  initiated: "Transacción iniciada",
-  sent: "Enviando solicitud al banco…",
-  waiting: "Esperando respuesta del terminal",
+  connecting: "Conectando con el terminal POS…",
+  initiated: "Iniciando cobro…",
+  sent: "Sigue las instrucciones en el terminal POS",
+  waiting: "Procesando pago en el terminal…",
   approved: "¡Pago aprobado!",
   rejected: "Pago rechazado",
   timeout: "Tiempo de espera agotado",
@@ -73,7 +79,16 @@ const STATUS_LABELS: Record<string, string> = {
 
 // ─── Componente ───────────────────────────────────────────────────────────────
 
-export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, onReject, onCancel }: Props) => {
+export const PagoScreen = ({
+  monto,
+  paymentId: _paymentId,
+  patente,
+  initialPartnerCode,
+  onSuccess,
+  onReject,
+  onCancel,
+  onPartnerCodeGenerated,
+}: Props) => {
   const [status, setStatus] = useState<TxStatus>("idle");
   const [posResult, setPosResult] = useState<PosResult | null>(null);
   const [terminalMsg, setTerminalMsg] = useState<string>("");
@@ -85,6 +100,8 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startedRef = useRef(false);
   const rejectedReportedRef = useRef(false);
+  const lastPartnerCodeRef = useRef<string>(initialPartnerCode || "");
+  const [isCheckingHistory, setIsCheckingHistory] = useState(false);
 
   // ─── Limpiar suscripciones y timers ───────────────────────────────────────
   const cleanup = useCallback(() => {
@@ -117,11 +134,18 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
 
     // Suscribir a actualizaciones antes de iniciar
     unsubTxRef.current = api.onTransactionUpdate((data: any) => {
+      console.log("[PagoScreen POS] Actualización de transacción recibida:", data);
       const s: TxStatus = data.status ?? "error";
       setStatus(s);
 
-      if (data.result) setPosResult(data.result as PosResult);
-      if (data.message) setErrorMsg(data.message);
+      if (data.result) {
+        console.log("[PagoScreen POS] Resultado detallado del POS (data.result):", data.result);
+        setPosResult(data.result as PosResult);
+      }
+      if (data.message) {
+        console.warn("[PagoScreen POS] Mensaje del POS/Bridge:", data.message);
+        setErrorMsg(data.message);
+      }
 
       // Estado terminal → detener contador
       if (["approved", "rejected", "timeout", "error", "cancelled"].includes(s)) {
@@ -129,11 +153,19 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
       }
 
       if (s === "approved" && data.result) {
+        console.log("[PagoScreen POS] ✅ Pago aprobado en UI con resultado:", data.result);
         setTimeout(() => onSuccess(data.result as PosResult), 1800);
       } else if (["rejected", "timeout", "error", "cancelled"].includes(s)) {
+        console.warn(`[PagoScreen POS] ⚠️ Transacción en estado terminal '${s}':`, data);
         if (!rejectedReportedRef.current) {
           rejectedReportedRef.current = true;
           onReject?.(data.result as PosResult);
+        }
+        // En cancelación explícita del POS, retornar al paso anterior automáticamente tras 2s
+        if (s === "cancelled") {
+          setTimeout(() => {
+            onCancel();
+          }, 2000);
         }
       }
     });
@@ -147,11 +179,24 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
 
     // Iniciar contador visual
     timerRef.current = setInterval(() => {
-      setElapsed((p) => p + 1);
+      setElapsed((p) => {
+        const next = p + 1;
+        if (next >= MAX_WAIT_S) {
+          if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
+          handleCancel();
+          return MAX_WAIT_S;
+        }
+        return next;
+      });
     }, 1000);
 
+    const partnerCode = `TOTEM-${patente}-${Date.now()}`;
+    lastPartnerCodeRef.current = partnerCode;
+    onPartnerCodeGenerated?.(partnerCode);
+    console.log(`[PagoScreen POS] Iniciando cobro con PARTNER_CODE: ${partnerCode}`);
+
     try {
-      await api.startCharge(monto, `TOTEM-${patente}-${Date.now()}`);
+      await api.startCharge(monto, partnerCode);
       setStatus("initiated");
     } catch (err: any) {
       console.error("[POS] Error al iniciar cargo:", err);
@@ -172,7 +217,7 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
         onReject?.();
       }
     }
-  }, [monto, patente, onSuccess, onReject]);
+  }, [monto, patente, onSuccess, onReject, onPartnerCodeGenerated]);
 
   // ─── Cancelar la transacción ──────────────────────────────────────────────
   const handleCancel = useCallback(async () => {
@@ -184,15 +229,47 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
     onCancel();
   }, [cleanup, onCancel]);
 
-  // ─── Reintentar (vuelve al paso anterior) ──────────────────────────────────
+  // ─── Reintentar pago con validación de historial previo (GET_HISTORY) ─────
   const handleRetry = useCallback(async () => {
-    const api = (window as any).electronAPI?.pos;
+    const previousCode = lastPartnerCodeRef.current;
+    console.log(`[PagoScreen POS] Acción de reintento iniciada. Verificando historial para partnerCode="${previousCode}" patente="${patente}"...`);
+
+    setIsCheckingHistory(true);
+    setTerminalMsg("Consultando historial en terminal POS...");
+
+    const check = await checkPosHistory(previousCode, patente);
+
+    if (check.status === "approved" && check.posResult) {
+      console.log("[PagoScreen POS] ✅ Pago previo asociado con ÉXITO encontrado en historial. Recuperando resultado...", check.posResult);
+      cleanup();
+      setStatus("approved");
+      setPosResult(check.posResult);
+      setTerminalMsg("Pago aprobado recuperado exitosamente.");
+      setIsCheckingHistory(false);
+
+      setTimeout(() => {
+        onSuccess(check.posResult!);
+      }, 1500);
+      return;
+    }
+
+    if (check.status === "cancelled") {
+      console.log("[PagoScreen POS] Transacción figura como 'cancelled' en historial. Siguiendo flujo normal...");
+    } else {
+      console.log(`[PagoScreen POS] Estado en historial: ${check.status}. Siguiendo flujo normal...`);
+    }
+
+    setIsCheckingHistory(false);
     cleanup();
+
+    // Flujo normal: reiniciar cobro con nuevo partner_code en el POS
+    const api = (window as any).electronAPI?.pos;
     try {
       if (api?.cancelTransaction) await api.cancelTransaction();
     } catch {}
-    onCancel();
-  }, [cleanup, onCancel]);
+
+    startPosCharge();
+  }, [cleanup, patente, onSuccess, startPosCharge]);
 
   // ─── Montar: lanzar carga automáticamente ─────────────────────────────────
   useEffect(() => {
@@ -314,20 +391,54 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
         }`}>
           {STATUS_LABELS[status] || "Procesando…"}
         </h2>
-        <p className="text-white/50 text-sm">
+        <p className="text-white/70 text-base md:text-lg font-medium">
           {status === "approved"
             ? `${formatCLP(monto)} cobrado correctamente`
             : isFailed
             ? (errorMsg || "Por favor, intenta de nuevo.")
-            : `No retires la tarjeta · ${formatCLP(monto)}`}
+            : `Acerca, inserta o desliza tu tarjeta en el terminal`}
         </p>
       </div>
 
-      {/* ── Mensaje intermedio del terminal (0900) ── */}
-      {isActive && terminalMsg && (
-        <div className="flex items-center gap-2.5 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm text-white/80 font-medium">
-          <Loader2 className="h-4 w-4 text-primary animate-spin shrink-0" />
-          {terminalMsg}
+      {/* ── Instrucciones visuales durante el cobro ── */}
+      {isActive && (
+        <div className="w-full max-w-lg bg-zinc-900/90 border border-white/15 rounded-2xl p-5 text-center space-y-4 shadow-xl">
+          <div className="flex items-center justify-between px-2 text-sm border-b border-white/10 pb-3">
+            <span className="text-white/60 font-medium">Monto a pagar:</span>
+            <span className="text-primary font-black text-2xl">{formatCLP(monto)}</span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3 text-center">
+            <div className="bg-white/5 border border-white/5 rounded-xl p-3 flex flex-col items-center gap-2">
+              <span className="text-2xl">💳</span>
+              <span className="text-xs text-white/90 font-bold leading-tight">
+                1. Acerca o inserta tu tarjeta
+              </span>
+            </div>
+            <div className="bg-white/5 border border-white/5 rounded-xl p-3 flex flex-col items-center gap-2">
+              <span className="text-2xl">🔢</span>
+              <span className="text-xs text-white/90 font-bold leading-tight">
+                2. Digita tu clave PIN si la solicita
+              </span>
+            </div>
+            <div className="bg-white/5 border border-white/5 rounded-xl p-3 flex flex-col items-center gap-2">
+              <span className="text-2xl">✅</span>
+              <span className="text-xs text-white/90 font-bold leading-tight">
+                3. Espera la confirmación en pantalla
+              </span>
+            </div>
+          </div>
+
+          {terminalMsg ? (
+            <div className="flex items-center justify-center gap-2.5 bg-primary/10 border border-primary/25 rounded-xl px-4 py-2.5 text-sm text-primary font-bold animate-pulse">
+              <Loader2 className="h-4 w-4 animate-spin shrink-0" />
+              <span>{terminalMsg}</span>
+            </div>
+          ) : (
+            <div className="text-xs text-white/40 flex items-center justify-center gap-1.5 font-medium">
+              <span>⚠️ No retires tu tarjeta hasta que el terminal lo indique</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -357,10 +468,11 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
         {isFailed && (
           <button
             onClick={handleRetry}
-            className="w-full py-3.5 rounded-xl bg-primary text-black font-bold text-sm flex items-center justify-center gap-2 hover:bg-primary/90 active:scale-[0.99] transition-all shadow-[var(--shadow-yellow)]"
+            disabled={isCheckingHistory}
+            className="w-full py-3.5 rounded-xl bg-primary text-black font-bold text-sm flex items-center justify-center gap-2 hover:bg-primary/90 active:scale-[0.99] transition-all shadow-[var(--shadow-yellow)] disabled:opacity-50"
           >
-            <RefreshCw className="h-4 w-4" />
-            Reintentar pago
+            <RefreshCw className={`h-4 w-4 ${isCheckingHistory ? "animate-spin" : ""}`} />
+            {isCheckingHistory ? "Verificando en terminal..." : "Reintentar pago"}
           </button>
         )}
         {!isTerminal && (
@@ -372,7 +484,8 @@ export const PagoScreen = ({ monto, paymentId: _paymentId, patente, onSuccess, o
         {(isActive || isFailed) && (
           <button
             onClick={handleCancel}
-            className="w-full py-3 rounded-xl bg-transparent border border-white/15 text-white/60 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-white/5 hover:text-white transition-all"
+            disabled={isCheckingHistory}
+            className="w-full py-3 rounded-xl bg-transparent border border-white/15 text-white/60 font-semibold text-sm flex items-center justify-center gap-2 hover:bg-white/5 hover:text-white transition-all disabled:opacity-40"
           >
             <X className="h-4 w-4" />
             {isFailed ? "Volver al resumen" : "Cancelar transacción"}

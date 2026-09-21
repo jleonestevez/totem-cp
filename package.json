@@ -1,10 +1,10 @@
 {
-  "name": "brave-turing",
+  "name": "central-parking-totem",
   "private": true,
   "version": "1.0.0",
   "description": "Robust ElectronJS app wrapping the quick-plate-calc React Totem application",
   "author": "Antigravity <info@example.com>",
-  "homepage": "https://github.com/example/brave-turing",
+  "homepage": "https://github.com/example/central-parking-totem",
   "main": "dist/main/main.cjs",
   "type": "module",
   "scripts": {

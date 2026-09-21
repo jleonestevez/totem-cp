@@ -93,6 +93,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     /** Consulta el estado actual de la transacción */
     getTransactionStatus: () => ipcRenderer.invoke('pos-get-transaction-status'),
 
+    /** Consulta el historial de transacciones en el terminal POS Bridge */
+    getHistory: () => ipcRenderer.invoke('pos-get-history'),
+
     /** Suscribe a actualizaciones de la transacción en curso */
     onTransactionUpdate: (callback: (data: {
       status: 'initiated' | 'sent' | 'waiting' | 'approved' | 'rejected' | 'timeout' | 'error' | 'cancelled';

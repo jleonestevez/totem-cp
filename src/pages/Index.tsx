@@ -7,6 +7,7 @@ import { Boleta } from "@/components/totem/Boleta";
 import { findByPatente, Vehicle } from "@/data/vehicles";
 import { useAuth } from "@/context/AuthContext";
 import { toast } from "@/hooks/use-toast";
+import { checkPosHistory } from "@/lib/posHistory";
 
 type Step = "patente" | "resumen" | "pago" | "boleta";
 
@@ -18,6 +19,8 @@ const Index = () => {
   const [vehicle, setVehicle] = useState<Vehicle | null>(null);
   const [paymentData, setPaymentData] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isVerifyingHistory, setIsVerifyingHistory] = useState(false);
+  const lastPartnerCodeRef = useRef<string>("");
   const autoClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [pago, setPago] = useState<{
     minutos: number;
@@ -28,19 +31,46 @@ const Index = () => {
     folio?: string | null;
   } | null>(null);
 
-  // ── Auto-limpieza 3s tras error de patente no encontrada ────────────────────
+  // ── Temporizador para que los mensajes de error duren 10 segundos en pantalla ──
   useEffect(() => {
     if (error && step === "patente") {
       if (autoClearRef.current) clearTimeout(autoClearRef.current);
       autoClearRef.current = setTimeout(() => {
-        setPatente("");
         setError(null);
-      }, 3000);
+      }, 10000);
     }
     return () => {
       if (autoClearRef.current) clearTimeout(autoClearRef.current);
     };
   }, [error, step]);
+
+  // ── Temporizador de inactividad global (30s) excepto en pantalla de pago ───
+  useEffect(() => {
+    // Si estamos en la pantalla de pago o ya estamos en el inicio sin texto, no es necesario
+    if (step === "pago") return;
+    if (step === "patente" && !patente && !error) return;
+
+    const INACTIVITY_TIMEOUT = 30_000; // 30 segundos
+    let inactivityTimer: ReturnType<typeof setTimeout>;
+
+    const resetInactivityTimer = () => {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      inactivityTimer = setTimeout(() => {
+        console.log("[Totem] Retornando al inicio por inactividad");
+        reset();
+      }, INACTIVITY_TIMEOUT);
+    };
+
+    resetInactivityTimer();
+
+    const events = ["mousedown", "mousemove", "touchstart", "keydown", "click"];
+    events.forEach((evt) => window.addEventListener(evt, resetInactivityTimer, { passive: true }));
+
+    return () => {
+      if (inactivityTimer) clearTimeout(inactivityTimer);
+      events.forEach((evt) => window.removeEventListener(evt, resetInactivityTimer));
+    };
+  }, [step, patente, error]);
 
   // ── Consultar patente ──────────────────────────────────────────────────────
   const handleBuscar = async (patenteOverride?: string) => {
@@ -111,6 +141,16 @@ const Index = () => {
       const baseUrl = import.meta.env.VITE_API_URL || "https://dev.siga-cps.cl";
       const url = `${baseUrl.replace(/\/$/, "")}/api/operation/cpm/totem_especial/confirm_payment`;
 
+      // Formatear medio_pago (ej: "Debito Mastercard" o según tipo y marca)
+      const rawCardType = posResult?.cardType || (posResult?.raw as any)?.CARD_TYPE || "";
+      const rawCardBrand = posResult?.cardBrand || (posResult?.raw as any)?.CARD_BRAND || "";
+      const medioPagoFormateado = [rawCardType, rawCardBrand].filter(Boolean).join(" ").trim() || (posResult?.cardType?.toUpperCase() ?? "TARJETA");
+
+      const authorizationCodeVal = posResult?.authorizationCode || (posResult?.raw as any)?.AUTH_CODE || "";
+      const nroOperationVal = posResult?.operationNumber || (posResult?.raw as any)?.PARTNER_CODE || "";
+      const codeKlapVal = posResult?.codeKlap || posResult?.ticketNumber || (posResult?.raw as any)?.MC_CODE || "";
+      const lastFourDigitsVal = posResult?.rawLastFourDigits || (posResult?.raw as any)?.LAST_4_DIGITS || (posResult?.lastFourDigits ? posResult.lastFourDigits.replace(/\D/g, "") : "");
+
       // Construir pay_info a partir del resultado POS
       const payInfo = {
         TOTAL: String(posResult?.amount ?? paymentData?.monto ?? 0),
@@ -122,26 +162,40 @@ const Index = () => {
         PROPINA: "0",
         MEDIO_PAGO: posResult?.cardType?.toUpperCase() ?? "TARJETA",
         MENSAJE_VISOR: posResult?.message ?? (status === "Confirmado" ? "APROBADO" : "RECHAZADO"),
-        CODIGO_AUTORIZACION: posResult?.authorizationCode ?? "",
-        ULTIMOS_DIGITOS: posResult?.lastFourDigits ?? "",
+        CODIGO_AUTORIZACION: authorizationCodeVal,
+        ULTIMOS_DIGITOS: posResult?.lastFourDigits ?? (lastFourDigitsVal ? `****${lastFourDigitsVal}` : ""),
         TIPO_TARJETA: posResult?.cardType ?? "",
         MARCA_TARJETA: posResult?.cardBrand ?? "",
-        TERMINAL_ID: posResult?.terminalId ?? "",
+        TERMINAL_ID: posResult?.terminalId ?? (posResult?.raw as any)?.N_TERMINAL ?? "",
+        authorization_code: authorizationCodeVal,
+        nro_operation: nroOperationVal,
+        code_klap: codeKlapVal,
+        last_four_digits: lastFourDigitsVal,
+        medio_pago: medioPagoFormateado,
         DATOS_ADQUIRENCIA_CLIENTE: {},
         DATOS_ADQUIRENCIA_COMERCIO: {},
         DATOS_ADQUIRENCIA_CLIENTE_IMPRIMIR: "",
         DATOS_ADQUIRENCIA_COMERCIO_IMPRIMIR: "",
       };
 
+      const requestBody = {
+        payment_id: paymentData?.id ?? paymentData?.payment_id,
+        payment_method: "Tarjeta",
+        status,
+        authorization_code: authorizationCodeVal,
+        nro_operation: nroOperationVal,
+        code_klap: codeKlapVal,
+        last_four_digits: lastFourDigitsVal,
+        medio_pago: medioPagoFormateado,
+        pay_info: payInfo,
+      };
+
+      console.log(`[confirm_payment] (${status}) Payload a enviar:`, JSON.stringify(requestBody, null, 2));
+
       const response = await apiFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          payment_id: paymentData?.id ?? paymentData?.payment_id,
-          payment_method: "Tarjeta",
-          pay_info: payInfo,
-          status,
-        }),
+        body: JSON.stringify(requestBody),
       });
 
       const responseText = await response.text();
@@ -179,6 +233,7 @@ const Index = () => {
 
   // ── POS aprobado ───────────────────────────────────────────────────────────
   const handlePosSuccess = async (posResult: PosResult) => {
+    console.log("[Index] POS Aprobado recibido con éxito. posResult:", posResult);
     const minutos = paymentData?.minutos ?? 0;
     const monto = posResult.amount ?? paymentData?.monto ?? 0;
 
@@ -198,23 +253,49 @@ const Index = () => {
     await handleConfirmPayment(posResult, "Rechazado");
   };
 
-  // ── POS cancelado / volver al paso previo ──────────────────────────────────
-  const handlePosCancel = () => {
-    // Limpiar estado del intento anterior
-    setPago(null);
-    setPaymentData(null);
+  // ── Manejar clic en "Pagar" con verificación previa de GET_HISTORY ─────────
+  const handlePay = async ({ minutos, monto }: { minutos: number; monto: number }) => {
+    setIsVerifyingHistory(true);
+    try {
+      const cleanPatent = (vehicle?.patente || patente || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+      const previousCode = lastPartnerCodeRef.current;
+      console.log(`[Index] Verificando historial POS al presionar Pagar para patente="${cleanPatent}" code="${previousCode}"...`);
 
-    // Regenerar nuevo cálculo (y nuevo payment_id pendiente) llamando al endpoint previo
-    const p = patente || vehicle?.patente;
-    if (p) {
-      handleBuscar(p);
-    } else {
-      reset();
+      const check = await checkPosHistory(previousCode, cleanPatent);
+
+      if (check.status === "approved" && check.posResult) {
+        console.log("[Index] ✅ Pago previo aprobado encontrado en historial al pulsar Pagar. Recuperando resultado...", check.posResult);
+        setIsVerifyingHistory(false);
+        await handlePosSuccess(check.posResult);
+        return;
+      }
+
+      if (check.status === "cancelled") {
+        console.log("[Index] Transacción previa en historial figura como cancelada. Siguiendo flujo normal de cobro...");
+      } else {
+        console.log(`[Index] Estado en historial: ${check.status}. Siguiendo flujo normal...`);
+      }
+    } catch (err) {
+      console.warn("[Index] Error al verificar historial en botón Pagar:", err);
+    } finally {
+      setIsVerifyingHistory(false);
     }
+
+    // Flujo normal: continuar a pantalla de pago
+    setPago({ minutos, monto, metodo: "Tarjeta" });
+    setStep("pago");
+  };
+
+  // ── POS cancelado / volver al paso previo sin re-consultar al backend ──────
+  const handlePosCancel = () => {
+    console.log("[Index] Volviendo a pantalla de resumen manteniendo datos originales sin re-consultar...");
+    setPago(null);
+    setStep("resumen");
   };
 
   // ── Reset global (limpieza total de memoria al volver al inicio) ─────────────
   const reset = () => {
+    lastPartnerCodeRef.current = "";
     setStep("patente");
     setPatente("");
     setError(null);
@@ -230,7 +311,7 @@ const Index = () => {
       {step === "patente" && (
         <PatenteKeypad
           value={patente}
-          onChange={(v) => { setPatente(v); setError(null); }}
+          onChange={(v) => setPatente(v)}
           onSubmit={() => handleBuscar()}
           error={error}
           isLoading={isLoading}
@@ -240,10 +321,8 @@ const Index = () => {
         <ResumenEstadia
           vehicle={vehicle}
           onBack={reset}
-          onPay={({ minutos, monto }) => {
-            setPago({ minutos, monto, metodo: "Tarjeta" });
-            setStep("pago");
-          }}
+          onPay={handlePay}
+          isVerifying={isVerifyingHistory}
           apiMonto={paymentData?.monto}
           apiMinutos={paymentData?.minutos}
           apiObservation={paymentData?.observation}
@@ -255,6 +334,10 @@ const Index = () => {
           monto={pago.monto}
           paymentId={paymentData?.id ?? paymentData?.payment_id ?? 0}
           patente={vehicle.patente}
+          initialPartnerCode={lastPartnerCodeRef.current}
+          onPartnerCodeGenerated={(code) => {
+            lastPartnerCodeRef.current = code;
+          }}
           onSuccess={handlePosSuccess}
           onReject={handlePosReject}
           onCancel={handlePosCancel}

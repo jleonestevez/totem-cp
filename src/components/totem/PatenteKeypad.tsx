@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Delete, Search, Mic, MicOff } from "lucide-react";
+import { Delete, Search, Mic, MicOff, AlertCircle } from "lucide-react";
 import { toast } from "@/hooks/use-toast";
 import { parsePatente, transcriptToPatente } from "@/lib/patente";
 
@@ -300,15 +300,15 @@ export const PatenteKeypad = ({ value, onChange, onSubmit, error, isLoading = fa
       <div className="w-full flex flex-col gap-3">
         <div className="grid grid-cols-1 md:grid-cols-[1.6fr_1fr] gap-3 items-stretch">
           {/* Display de Patente (6 casillas amarillas) */}
-          <div className="bg-primary rounded-2xl p-2.5 flex items-center justify-between gap-2 border border-primary/20 shadow-lg">
+          <div className="bg-primary rounded-2xl p-2.5 md:p-3 flex items-center justify-between gap-2 border border-primary/20 shadow-lg">
             {Array.from({ length: 6 }).map((_, idx) => {
               const char = value[idx] || "";
               return (
                 <div
                   key={idx}
-                  className="flex-1 h-11 md:h-13 rounded-xl border border-black flex items-center justify-center bg-[#fadb42] shadow-inner"
+                  className="flex-1 h-13 md:h-16 rounded-xl border-2 border-black/80 flex items-center justify-center bg-[#fadb42] shadow-inner"
                 >
-                  <span className="text-black font-sans font-black text-xl md:text-2xl select-none">
+                  <span className="text-black font-sans font-black text-2xl md:text-3xl select-none">
                     {char}
                   </span>
                 </div>
@@ -366,53 +366,69 @@ export const PatenteKeypad = ({ value, onChange, onSubmit, error, isLoading = fa
         </div>
 
         {error && (
-          <p className="text-destructive text-sm text-center mt-0.5 font-semibold">{error}</p>
+          <div className="relative bg-white border-2 border-red-600 rounded-2xl px-5 py-3.5 shadow-2xl flex flex-col items-center justify-center gap-2 animate-in fade-in zoom-in-95 duration-200 overflow-hidden">
+            <div className="flex items-center justify-center gap-3">
+              <AlertCircle className="h-6 w-6 text-red-600 shrink-0" />
+              <span className="text-red-700 font-black text-base md:text-lg text-center leading-snug select-none">
+                {error}
+              </span>
+            </div>
+            <div className="w-full h-1.5 bg-red-100 rounded-full overflow-hidden">
+              <div 
+                className="h-full bg-red-600 rounded-full"
+                style={{
+                  width: '100%',
+                  animation: 'shrinkWidth 10s linear forwards'
+                }}
+              />
+            </div>
+          </div>
         )}
       </div>
 
-      {/* ABAJO: teclado grande sin divisores */}
-      <div className="flex flex-col gap-1.5">
+      {/* ABAJO: teclado grande sin divisores (+20% adicional) */}
+      <div className="flex flex-col gap-2.5 md:gap-3">
         {/* ROW LETRAS */}
         {ROW_LETTERS.map((row, i) => (
-          <div key={i} className="grid grid-cols-10 gap-1.5">
+          <div key={i} className="grid grid-cols-10 gap-2 md:gap-2.5">
             {row.map((k) => (
               <button
                 key={k}
                 onClick={() => press(k)}
-                className="h-10 md:h-11.5 rounded-xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-bold text-lg md:text-xl transition active:scale-95 flex items-center justify-center select-none"
+                className="h-[64px] md:h-[74px] rounded-2xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-black text-2xl md:text-3xl transition active:scale-95 flex items-center justify-center select-none shadow-md"
               >
                 {k}
               </button>
             ))}
             {row.length < 10 && Array.from({ length: 10 - row.length }).map((_, idx) => (
-              <div key={`spacer-${idx}`} className="h-10 md:h-11.5 rounded-xl" />
+              <div key={`spacer-${idx}`} className="h-[64px] md:h-[74px] rounded-2xl" />
             ))}
           </div>
         ))}
 
         {/* ROW NÚMEROS Y ACCIONES */}
-        <div className="grid grid-cols-12 gap-1.5">
+        <div className="grid grid-cols-12 gap-2 md:gap-2.5">
           {ROW_NUMBERS.map((k) => (
             <button
               key={k}
               onClick={() => press(k)}
-              className="h-10 md:h-11.5 rounded-xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-bold text-lg md:text-xl transition active:scale-95 flex items-center justify-center select-none"
+              className="h-[64px] md:h-[74px] rounded-2xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-black text-2xl md:text-3xl transition active:scale-95 flex items-center justify-center select-none shadow-md"
             >
               {k}
             </button>
           ))}
           <button
             onClick={() => onChange("")}
-            className="h-10 md:h-11.5 rounded-xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-bold text-xs md:text-sm transition flex items-center justify-center select-none"
+            className="h-[64px] md:h-[74px] rounded-2xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-black text-sm md:text-lg transition flex items-center justify-center select-none shadow-md px-1"
           >
             Limpiar
           </button>
           <button
             onClick={() => press("⌫")}
-            className="h-10 md:h-11.5 rounded-xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-bold transition flex items-center justify-center gap-1 text-xs md:text-sm select-none"
+            className="h-[64px] md:h-[74px] rounded-2xl bg-[#2a2a2a] hover:bg-zinc-700 active:bg-primary active:text-black border border-zinc-800 text-white font-black transition flex items-center justify-center gap-1 text-sm md:text-lg select-none shadow-md"
             aria-label="Borrar"
           >
-            <Delete className="h-4.5 w-4.5" />
+            <Delete className="h-7 w-7" />
           </button>
         </div>
       </div>
@@ -422,7 +438,7 @@ export const PatenteKeypad = ({ value, onChange, onSubmit, error, isLoading = fa
         onClick={onSubmit}
         disabled={isLoading || value.replace(/[\s-]/g, "").length < 4}
         className={[
-          "w-full py-3 rounded-xl text-base font-extrabold flex items-center justify-center gap-2 transition-all duration-200 select-none",
+          "w-full py-4 md:py-5 rounded-2xl text-xl md:text-2xl font-black flex items-center justify-center gap-3 transition-all duration-200 select-none shadow-lg",
           (isLoading || value.replace(/[\s-]/g, "").length < 4)
             ? "bg-[#6c5816] text-black/40 cursor-not-allowed border border-[#6c5816]/20"
             : "bg-primary text-black hover:bg-primary/90 active:scale-[0.99] shadow-[var(--shadow-yellow)] border border-primary/20",
@@ -430,12 +446,12 @@ export const PatenteKeypad = ({ value, onChange, onSubmit, error, isLoading = fa
       >
         {isLoading ? (
           <>
-            <span className="animate-spin inline-block h-4.5 w-4.5 border-2 border-black border-t-transparent rounded-full mr-1" />
+            <span className="animate-spin inline-block h-6 w-6 border-2 border-black border-t-transparent rounded-full mr-2" />
             Consultando patente...
           </>
         ) : (
           <>
-            <Search className="h-5 w-5" />
+            <Search className="h-7 w-7" />
             Buscar mi vehículo
           </>
         )}
