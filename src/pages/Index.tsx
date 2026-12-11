@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef } from "react";
 import { TotemShell } from "@/components/totem/TotemShell";
+import { HomeScreen, FlowOption } from "@/components/totem/HomeScreen";
+import { QrScanScreen } from "@/components/totem/QrScanScreen";
+import { VozPatenteScreen } from "@/components/totem/VozPatenteScreen";
 import { PatenteKeypad } from "@/components/totem/PatenteKeypad";
 import { ResumenEstadia } from "@/components/totem/ResumenEstadia";
 import { PagoScreen, PosResult } from "@/components/totem/PagoScreen";
@@ -8,12 +11,15 @@ import { findByPatente, Vehicle } from "@/data/vehicles";
 import { useAuth } from "@/context/AuthContext";
 import { toast } from "@/hooks/use-toast";
 import { checkPosHistory } from "@/lib/posHistory";
+import { useBarcodeScanner } from "@/lib/scanner";
+import { playSectionAudio, stopSectionAudio } from "@/lib/sectionAudio";
 
-type Step = "patente" | "resumen" | "pago" | "boleta";
+type Step = "home" | "qr" | "patente" | "voz" | "resumen" | "pago" | "boleta";
 
 const Index = () => {
   const { apiFetch } = useAuth();
-  const [step, setStep] = useState<Step>("patente");
+  const [step, setStep] = useState<Step>("home");
+  const [lang, setLang] = useState<"es" | "en">("es");
   const [patente, setPatente] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [vehicle, setVehicle] = useState<Vehicle | null>(null);
@@ -31,9 +37,18 @@ const Index = () => {
     folio?: string | null;
   } | null>(null);
 
+  // ── Audio de bienvenida por sección (voz se coordina en VozPatenteScreen) ──
+  useEffect(() => {
+    if (step === "voz") return;
+    playSectionAudio(step);
+    return () => {
+      stopSectionAudio();
+    };
+  }, [step]);
+
   // ── Temporizador para que los mensajes de error duren 10 segundos en pantalla ──
   useEffect(() => {
-    if (error && step === "patente") {
+    if (error && (step === "home" || step === "qr" || step === "patente" || step === "voz")) {
       if (autoClearRef.current) clearTimeout(autoClearRef.current);
       autoClearRef.current = setTimeout(() => {
         setError(null);
@@ -44,11 +59,9 @@ const Index = () => {
     };
   }, [error, step]);
 
-  // ── Temporizador de inactividad global (30s) excepto en pantalla de pago ───
+  // ── Temporizador de inactividad global (30s) excepto en inicio y pantalla de pago ───
   useEffect(() => {
-    // Si estamos en la pantalla de pago o ya estamos en el inicio sin texto, no es necesario
-    if (step === "pago") return;
-    if (step === "patente" && !patente && !error) return;
+    if (step === "pago" || step === "home") return;
 
     const INACTIVITY_TIMEOUT = 30_000; // 30 segundos
     let inactivityTimer: ReturnType<typeof setTimeout>;
@@ -72,9 +85,47 @@ const Index = () => {
     };
   }, [step, patente, error]);
 
+  // ── Detección de lectura de código QR / código de barras (USB HID) ─────────
+  useBarcodeScanner({
+    onScan: (scannedPatent, raw) => {
+      console.log(`[QR Scanner] Lectura detectada: "${raw}" -> Patente: "${scannedPatent}"`);
+      setPatente(scannedPatent);
+      setError(null);
+      if (step === "home") {
+        setStep("qr");
+      }
+      handleBuscar(scannedPatent, "qr");
+      toast({
+        title: "Lectura de QR Exitosa",
+        description: `Consultando patente: ${scannedPatent}`,
+      });
+    },
+    onKeyPress: (char) => {
+      if (step === "patente") {
+        setPatente((prev) => (prev.length < 6 ? prev + char : prev));
+      }
+    },
+    onBackspace: () => {
+      if (step === "patente") {
+        setPatente((prev) => prev.slice(0, -1));
+      }
+    },
+    onEnter: () => {
+      if ((step === "patente" || step === "voz") && patente.length >= 4) {
+        handleBuscar();
+      }
+    },
+    enabled: true,
+  });
+
   // ── Consultar patente ──────────────────────────────────────────────────────
-  const handleBuscar = async (patenteOverride?: string) => {
+  const handleBuscar = async (
+    patenteOverride?: string,
+    fallbackStep?: "qr" | "patente" | "voz"
+  ) => {
     const targetPatent = (patenteOverride ?? patente).trim();
+    const errorStep =
+      fallbackStep ?? (step === "qr" || step === "voz" || step === "patente" ? step : "patente");
     if (!targetPatent) {
       setError("Por favor, ingresa una patente.");
       return;
@@ -88,7 +139,7 @@ const Index = () => {
     setVehicle(null);
 
     try {
-      const baseUrl = import.meta.env.VITE_API_URL || "https://dev.siga-cps.cl";
+      const baseUrl = import.meta.env.VITE_API_URL || "https://www.siga-cps.cl";
       const url = `${baseUrl.replace(/\/$/, "")}/api/operation/cpm/totem_especial/calculate_payment`;
 
       const response = await apiFetch(url, {
@@ -121,12 +172,12 @@ const Index = () => {
         setStep("resumen");
       } else {
         setError(data.message || "No se pudo calcular el pago para la patente especificada.");
-        setStep("patente");
+        setStep(errorStep);
       }
     } catch (err: any) {
       console.error("Error al calcular pago:", err);
       setError("Error de red al consultar la patente. Por favor, reintenta.");
-      setStep("patente");
+      setStep(errorStep);
     } finally {
       setIsLoading(false);
     }
@@ -138,7 +189,7 @@ const Index = () => {
     status: "Confirmado" | "Rechazado" = "Confirmado"
   ): Promise<{ ticketUrl: string | null; folio: string | null } | null> => {
     try {
-      const baseUrl = import.meta.env.VITE_API_URL || "https://dev.siga-cps.cl";
+      const baseUrl = import.meta.env.VITE_API_URL || "https://www.siga-cps.cl";
       const url = `${baseUrl.replace(/\/$/, "")}/api/operation/cpm/totem_especial/confirm_payment`;
 
       // Formatear medio_pago (ej: "Debito Mastercard" o según tipo y marca)
@@ -296,7 +347,7 @@ const Index = () => {
   // ── Reset global (limpieza total de memoria al volver al inicio) ─────────────
   const reset = () => {
     lastPartnerCodeRef.current = "";
-    setStep("patente");
+    setStep("home");
     setPatente("");
     setError(null);
     setVehicle(null);
@@ -304,17 +355,71 @@ const Index = () => {
     setPago(null);
   };
 
-  const stepIndex = { patente: 0, resumen: 1, pago: 1, boleta: 2 }[step];
+  const handleSelectFlow = (flow: FlowOption) => {
+    setPatente("");
+    setError(null);
+    setStep(flow);
+  };
+
+  const stepIndex = {
+    home: 0,
+    qr: 0,
+    patente: 0,
+    voz: 0,
+    resumen: 1,
+    pago: 1,
+    boleta: 2,
+  }[step];
 
   return (
-    <TotemShell step={stepIndex}>
+    <TotemShell
+      step={stepIndex}
+      hideSteps={step === "home"}
+      lang={lang}
+      onToggleLang={() => setLang((prev) => (prev === "es" ? "en" : "es"))}
+    >
+      {step === "home" && (
+        <HomeScreen
+          onSelectFlow={handleSelectFlow}
+          lang={lang}
+        />
+      )}
+      {step === "qr" && (
+        <QrScanScreen
+          onBack={reset}
+          onSwitchToKeyboard={() => {
+            setError(null);
+            setStep("patente");
+          }}
+          isLoading={isLoading}
+          error={error}
+          lang={lang}
+        />
+      )}
       {step === "patente" && (
         <PatenteKeypad
           value={patente}
           onChange={(v) => setPatente(v)}
           onSubmit={() => handleBuscar()}
+          onBack={reset}
           error={error}
           isLoading={isLoading}
+          lang={lang}
+        />
+      )}
+      {step === "voz" && (
+        <VozPatenteScreen
+          value={patente}
+          onChange={(v) => setPatente(v)}
+          onSubmit={() => handleBuscar()}
+          onBack={reset}
+          onSwitchToKeyboard={() => {
+            setError(null);
+            setStep("patente");
+          }}
+          error={error}
+          isLoading={isLoading}
+          lang={lang}
         />
       )}
       {step === "resumen" && vehicle && (

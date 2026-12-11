@@ -211,11 +211,8 @@ export const PagoScreen = ({
         setStatus("error");
         setErrorMsg(msg || "No se pudo iniciar la transacción.");
       }
-
-      if (!rejectedReportedRef.current) {
-        rejectedReportedRef.current = true;
-        onReject?.();
-      }
+      // No reportar onReject() al backend si es una falla de conexión o inicio del terminal,
+      // para permitir al usuario reconectar el POS y reintentar sin quemar el pago.
     }
   }, [monto, patente, onSuccess, onReject, onPartnerCodeGenerated]);
 

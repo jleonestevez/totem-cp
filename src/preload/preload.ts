@@ -58,6 +58,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     login: (data: any) => ipcRenderer.invoke('auth-login', data)
   },
 
+  // Teclado en pantalla (OSK / Squeekboard en Linux/Raspberry Pi)
+  keyboard: {
+    show: () => ipcRenderer.invoke('keyboard-show'),
+    hide: () => ipcRenderer.invoke('keyboard-hide'),
+  },
+
   // Solicitudes API genéricas nativas
   api: {
     request: (config: any) => ipcRenderer.invoke('api-request', config)

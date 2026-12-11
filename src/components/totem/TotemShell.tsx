@@ -5,11 +5,27 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { LogOut, CreditCard, X, RefreshCw, Delete } from "lucide-react";
 import logo from "@/assets/central-parking-logo.png";
 
-type Props = { children: ReactNode; step: number };
+type Props = {
+  children: ReactNode;
+  step: number;
+  hideSteps?: boolean;
+  lang?: "es" | "en";
+  onToggleLang?: () => void;
+};
 
-const STEPS = ["INGRESAR PATENTE", "RESUMEN PAGAR", "RETIRO DE BOLETA"];
+const STEPS_BY_LANG = {
+  es: ["INGRESAR PATENTE", "RESUMEN PAGAR", "RETIRO DE BOLETA"],
+  en: ["ENTER PLATE", "SUMMARY & PAY", "RECEIPT"],
+} as const;
 
-export const TotemShell = ({ children, step }: Props) => {
+export const TotemShell = ({
+  children,
+  step,
+  hideSteps = false,
+  lang = "es",
+  onToggleLang,
+}: Props) => {
+  const steps = STEPS_BY_LANG[lang];
   const { user, logout, trigger401 } = useAuth();
   const [logoClicks, setLogoClicks] = useState(0);
   const [showLogin, setShowLogin] = useState(false);
@@ -230,7 +246,12 @@ export const TotemShell = ({ children, step }: Props) => {
 
   return (
     <div className="h-screen w-screen bg-black flex flex-col overflow-hidden p-[5px] m-0 box-border">
-      <div className="totem-frame flex-1 w-full h-full flex flex-col rounded-2xl overflow-hidden p-0 max-w-none shadow-none border border-white/10">
+      <div
+        className={[
+          "totem-frame flex-1 w-full h-full flex flex-col rounded-2xl overflow-hidden p-0 max-w-none shadow-none border",
+          hideSteps ? "border-primary/70" : "border-white/10",
+        ].join(" ")}
+      >
         <div className="flex items-center justify-between px-6 py-1 border-b border-white/5 select-none">
           <div className="h-2 w-2 rounded-full bg-primary/70 animate-pulse" />
           <span className="text-[10px] tracking-[0.3em] text-primary/70 font-semibold">
@@ -240,97 +261,124 @@ export const TotemShell = ({ children, step }: Props) => {
         </div>
 
         <div className="totem-screen flex-1 w-full h-full rounded-none overflow-hidden border-none flex flex-col relative">
-          <header className="flex items-center justify-between px-16 md:px-24 pt-4 gap-8 select-none">
-            {/* Usuario autenticado: solo avatar interactivo en el extremo izquierdo */}
-            <div className="relative">
-              <button
-                onClick={() => setShowLogoutMenu(!showLogoutMenu)}
-                className="h-10 w-10 rounded-full border border-primary/45 hover:border-primary shadow-inner overflow-hidden transition-all active:scale-95 focus:outline-none flex items-center justify-center bg-white/5"
-                title={user?.name || "Usuario"}
-              >
-                <img src={logo} alt="Central Parking" className="h-full w-full object-contain p-1.5" />
-              </button>
+          <header className="flex items-center justify-between px-12 md:px-20 py-3.5 gap-6 border-b border-white/10 select-none shrink-0">
+            {/* Izquierda: avatar operador + wordmark ParknPay */}
+            <div className="flex items-center gap-3.5 shrink-0">
+              <div className="relative">
+                <button
+                  onClick={() => setShowLogoutMenu(!showLogoutMenu)}
+                  className="h-10 w-10 rounded-full border border-primary/45 hover:border-primary shadow-inner overflow-hidden transition-all active:scale-95 focus:outline-none flex items-center justify-center bg-white/5"
+                  title={user?.name || "Usuario"}
+                >
+                  <img src={logo} alt="Central Parking" className="h-full w-full object-contain p-1.5" />
+                </button>
 
-              {showLogoutMenu && (
-                <>
-                  {/* Overlay invisible para cerrar el menú al hacer click fuera */}
-                  <div 
-                    className="fixed inset-0 z-40 cursor-default" 
-                    onClick={() => setShowLogoutMenu(false)}
-                  />
-                  <div className="absolute left-0 mt-2 z-50 bg-zinc-900/95 border border-white/10 rounded-xl p-2 shadow-2xl flex flex-col min-w-[160px] backdrop-blur-md animate-in fade-in-50 slide-in-from-top-2 duration-150">
-                    <div className="px-3 py-1.5 text-left border-b border-white/5 mb-1 select-none">
-                      <div className="font-extrabold text-xs text-white truncate">{user?.name}</div>
-                      <div className="text-[9px] text-white/40 truncate mt-0.5">Operador Autenticado</div>
+                {showLogoutMenu && (
+                  <>
+                    {/* Overlay invisible para cerrar el menú al hacer click fuera */}
+                    <div 
+                      className="fixed inset-0 z-40 cursor-default" 
+                      onClick={() => setShowLogoutMenu(false)}
+                    />
+                    <div className="absolute left-0 mt-2 z-50 bg-zinc-900/95 border border-white/10 rounded-xl p-2 shadow-2xl flex flex-col min-w-[160px] backdrop-blur-md animate-in fade-in-50 slide-in-from-top-2 duration-150">
+                      <div className="px-3 py-1.5 text-left border-b border-white/5 mb-1 select-none">
+                        <div className="font-extrabold text-xs text-white truncate">{user?.name}</div>
+                        <div className="text-[9px] text-white/40 truncate mt-0.5">Operador Autenticado</div>
+                      </div>
+                      <button
+                        onClick={() => {
+                          setShowLogoutMenu(false);
+                          startTestTransaction();
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-lg text-xs font-bold text-emerald-400 hover:bg-emerald-500/10 flex items-center gap-2 transition mb-1"
+                      >
+                        <CreditCard className="h-3.5 w-3.5" />
+                        Probar Venta POS
+                      </button>
+                      <button
+                        onClick={() => {
+                          setShowLogoutMenu(false);
+                          logout();
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-lg text-xs font-bold text-red-400 hover:bg-red-500/10 flex items-center gap-2 transition"
+                      >
+                        <LogOut className="h-3.5 w-3.5" />
+                        Cerrar Sesión
+                      </button>
                     </div>
-                    <button
-                      onClick={() => {
-                        setShowLogoutMenu(false);
-                        startTestTransaction();
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-lg text-xs font-bold text-emerald-400 hover:bg-emerald-500/10 flex items-center gap-2 transition mb-1"
-                    >
-                      <CreditCard className="h-3.5 w-3.5" />
-                      Probar Venta POS
-                    </button>
-                    <button
-                      onClick={() => {
-                        setShowLogoutMenu(false);
-                        logout();
-                      }}
-                      className="w-full text-left px-3 py-2 rounded-lg text-xs font-bold text-red-400 hover:bg-red-500/10 flex items-center gap-2 transition"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      Cerrar Sesión
-                    </button>
-                  </div>
-                </>
+                  </>
+                )}
+              </div>
+
+              <div className="text-2xl md:text-3xl font-black tracking-tight leading-none">
+                <span className="text-zinc-200">Parkn</span>
+                <span className="text-primary">Pay</span>
+              </div>
+            </div>
+
+            {/* Centro: barra de progreso de pasos */}
+            <div className="flex-1 flex justify-center min-w-0">
+              {!hideSteps && (
+                <div className="w-full max-w-2xl flex items-center gap-3">
+                  {steps.map((label, i) => {
+                    const active = i === step;
+                    const done = i < step;
+                    return (
+                      <div key={label} className="flex-1 flex items-center gap-2">
+                        <div
+                          className={[
+                            "h-1.5 flex-1 rounded-full transition-all",
+                            done || active ? "bg-primary" : "bg-white/10",
+                          ].join(" ")}
+                        />
+                        <span
+                          className={[
+                            "text-[11px] uppercase tracking-wider font-semibold whitespace-nowrap",
+                            active ? "text-primary" : done ? "text-white/70" : "text-white/30",
+                          ].join(" ")}
+                        >
+                          {label}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </div>
 
-            {/* Barra de progreso de pasos */}
-            <div className="flex-1 max-w-4xl">
-              <div className="flex items-center gap-4">
-                {STEPS.map((label, i) => {
-                  const active = i === step;
-                  const done = i < step;
-                  return (
-                    <div key={label} className="flex-1 flex items-center gap-2">
-                      <div
-                        className={[
-                          "h-1.5 flex-1 rounded-full transition-all",
-                          done || active ? "bg-primary" : "bg-white/10",
-                        ].join(" ")}
-                      />
-                      <span
-                        className={[
-                          "text-xs uppercase tracking-widest font-semibold whitespace-nowrap",
-                          active ? "text-primary" : done ? "text-white/70" : "text-white/30",
-                        ].join(" ")}
-                      >
-                        {label}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+            {/* Derecha: selector ES · EN + Fecha / Hora (Click target secreto para panel de admin) */}
+            <div className="flex items-center gap-4 shrink-0">
+              {onToggleLang && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onToggleLang}
+                    className="rounded-full border border-white/25 bg-white/5 hover:bg-white/10 px-3.5 py-1.5 text-xs font-bold tracking-wider transition active:scale-95 flex items-center gap-1.5"
+                    aria-label="Cambiar idioma / Switch language"
+                  >
+                    <span className={lang === "es" ? "text-primary" : "text-white/50"}>ES</span>
+                    <span className="text-white/30">·</span>
+                    <span className={lang === "en" ? "text-primary" : "text-white/50"}>EN</span>
+                  </button>
+                  <div className="h-7 w-px bg-white/10" />
+                </>
+              )}
 
-            {/* Fecha / Hora (Click target secreto para panel de admin) */}
-            <div
-              className="text-right cursor-pointer select-none active:scale-95 transition-all p-1"
-              onClick={handleLogoClick}
-            >
-              <div className="text-[10px] uppercase tracking-widest text-white/50 font-bold">
-                {time.toLocaleDateString("es-CL", { weekday: "long" }).toUpperCase()}
-              </div>
-              <div className="text-white font-mono text-xl font-bold mt-0.5">
-                {time.toLocaleTimeString("es-CL", { hour: "2-digit", minute: "2-digit" })}
+              <div
+                className="text-right cursor-pointer select-none active:scale-95 transition-all p-1"
+                onClick={handleLogoClick}
+              >
+                <div className="text-[10px] uppercase tracking-widest text-white/50 font-bold">
+                  {time.toLocaleDateString(lang === "en" ? "en-US" : "es-CL", { weekday: "long" }).toUpperCase()}
+                </div>
+                <div className="text-white font-mono text-xl font-bold mt-0.5 leading-none">
+                  {time.toLocaleTimeString("es-CL", { hour: "2-digit", minute: "2-digit" })}
+                </div>
               </div>
             </div>
           </header>
 
-          <main className="px-12 md:px-20 py-3 md:py-4 flex-1 text-white flex flex-col min-h-0 overflow-hidden">
+          <main className="px-12 md:px-20 py-4 flex-1 text-white flex flex-col min-h-0 overflow-hidden">
             {children}
           </main>
 

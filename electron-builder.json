@@ -10,7 +10,8 @@
     "dist/preload/**/*",
     "dist/renderer/**/*",
     "package.json",
-    ".env"
+    ".env",
+    "!node_modules/@serialport/bindings-cpp/build/**/*"
   ],
   "asarUnpack": [
     "**/node_modules/@serialport/bindings-cpp/**/*"

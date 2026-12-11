@@ -37,22 +37,59 @@ export async function checkPosHistory(
       );
 
       const matched = sortedHistory.find((entry: any) => {
-        const entryCode = String(entry.PARTNER_CODE || entry.partner_code || "").toUpperCase();
+        const entryCode = String(
+          entry.PARTNER_CODE || 
+          entry.partner_code || 
+          entry.result?.PARTNER_CODE || 
+          entry.mappedResult?.operationNumber || 
+          ""
+        ).toUpperCase();
 
         const matchesCode = Boolean(previousCode && entryCode === previousCode.toUpperCase());
         const matchesPlate = Boolean(cleanPatent && entryCode.includes(cleanPatent));
 
         if (!matchesCode && !matchesPlate) return false;
 
+        // 1. Coincidencia exacta con el partner_code de la sesión activa:
+        if (matchesCode) {
+          console.log(`[posHistory] ✅ Coincidencia exacta por previousCode="${previousCode}".`);
+          return true;
+        }
+
+        // 2. Coincidencia por patente:
+        // El partner_code generado por el tótem tiene el formato TOTEM-{patente}-{Date.now()}.
+        const codeTsMatch = entryCode.match(/(\d{12,14})$/);
+        if (codeTsMatch) {
+          const codeTs = Number(codeTsMatch[1]);
+          if (codeTs > 0 && Math.abs(now - codeTs) <= MAX_AGE_MS) {
+            console.log(`[posHistory] ✅ Coincidencia por patente dentro de 20 min (timestamp en código: ${codeTs}).`);
+            return true;
+          }
+        }
+
+        // 3. Fallback: verificar el timestamp nativo reportado por el terminal POS
         const ts = Number(entry.timestamp || 0);
-        const isWithin20Min = ts > 0 && Math.abs(now - ts) <= MAX_AGE_MS;
-        return isWithin20Min;
+        if (ts > 0 && Math.abs(now - ts) <= MAX_AGE_MS) {
+          console.log(`[posHistory] ✅ Coincidencia por patente dentro de 20 min (timestamp POS: ${ts}).`);
+          return true;
+        }
+
+        console.log(`[posHistory] Transacción con patente coincide pero fuera de margen de 20 min (entryCode: ${entryCode}, ts: ${ts}, now: ${now})`);
+        return false;
       });
 
       if (matched) {
         console.log(`[posHistory] Entrada coincidente encontrada (status: ${matched.status}):`, matched);
-        if (matched.status === "approved") {
+        const resultCode = String(matched.result?.RESULT_CODE ?? matched.mappedResult?.responseCode ?? "").trim();
+        const isApproved = matched.status === "approved" || 
+                           resultCode === "00" || 
+                           resultCode === "01" || 
+                           resultCode === "0" || 
+                           matched.mappedResult?.responseCode === "00";
+
+        if (isApproved) {
           const posResult = (matched.mappedResult || matched.result) as PosResult;
+          console.log("[posHistory] ✅ Transacción verificada como APROBADA en historial:", posResult);
           return {
             status: "approved",
             posResult,

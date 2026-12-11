@@ -71,14 +71,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const login = async (email: string, password: string): Promise<{ success: boolean; message: string }> => {
     logMessage(`[Login Attempt] Iniciando intento de inicio de sesión para: ${email}`);
     try {
-      const baseUrl = import.meta.env.VITE_API_URL || "https://dev.siga-cps.cl";
+      const baseUrl = import.meta.env.VITE_API_URL || "https://www.siga-cps.cl";
       const url = `${baseUrl.replace(/\/$/, "")}/api/auth/login`;
 
       let result;
       const api = (window as any).electronAPI;
       if (api?.auth?.login) {
         logMessage(`[Login Attempt] Usando canal IPC nativo de Electron para llamar: ${url}`);
-        result = await api.auth.login({ email, password, url });
+        result = await api.auth.login({ email, password, url, totem_especial: true });
       } else {
         logMessage(`[Login Attempt] Usando fetch directo en navegador para llamar: ${url}`);
         try {
@@ -87,7 +87,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             headers: {
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({ email, password }),
+            body: JSON.stringify({ email, password, totem_especial: true }),
           });
           const status = response.status;
           const text = await response.text();

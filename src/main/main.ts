@@ -38,6 +38,9 @@ import { exec } from 'child_process';
   if (!process.env.AWS_REGION) process.env.AWS_REGION = 'us-east-1';
 })();
 
+// Permitir reproducción automática de audio de bienvenida en el tótem sin requerir gesto previo
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
 // En Linux / Raspberry Pi OS (Wayland/X11), forzar renderizado Xwayland/X11 y deshabilitar GPU crash
 if (process.platform === 'linux') {
   app.disableHardwareAcceleration();
@@ -176,6 +179,13 @@ function createWindow() {
 
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window-state-changed', { isMaximized: false });
+  });
+
+  // En modo kiosko, si por alguna razón la ventana pierde el foco, recuperarlo de inmediato para no perder lecturas del lector QR USB
+  mainWindow.on('blur', () => {
+    if (isKiosk) {
+      mainWindow?.focus();
+    }
   });
 }
 
@@ -598,11 +608,11 @@ ipcMain.handle('sys-get-log-path', () => {
 });
 
 // 6. Autenticación nativa (Bypass de restricciones de navegador / CORS / Certificados)
-ipcMain.handle('auth-login', async (event, { email, password, url }) => {
-  const targetUrl = url || "https://dev.siga-cps.cl/api/auth/login";
+ipcMain.handle('auth-login', async (event, { email, password, url, totem_especial }) => {
+  const targetUrl = url || "https://www.siga-cps.cl/api/auth/login";
   const startTime = Date.now();
 
-  writeToLog('HTTP_REQ', `[auth-login] POST ${targetUrl}`, { email, passwordLength: password?.length });
+  writeToLog('HTTP_REQ', `[auth-login] POST ${targetUrl}`, { email, passwordLength: password?.length, totem_especial });
 
   const oldReject = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
   try {
@@ -610,12 +620,19 @@ ipcMain.handle('auth-login', async (event, { email, password, url }) => {
       process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
     }
 
+    const payload: Record<string, any> = { email, password };
+    if (totem_especial !== undefined) {
+      payload.totem_especial = totem_especial;
+    } else {
+      payload.totem_especial = true;
+    }
+
     const response = await fetch(targetUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify(payload),
     });
 
     const status = response.status;
@@ -636,6 +653,33 @@ ipcMain.handle('auth-login', async (event, { email, password, url }) => {
       delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     }
   }
+});
+
+// Control de Teclado en Pantalla (Squeekboard / Wayland / OSK)
+ipcMain.handle('keyboard-show', () => {
+  if (process.platform === 'linux') {
+    exec('busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b true', (err) => {
+      if (err) {
+        writeToLog('ERROR', `[Keyboard] Error mostrando squeekboard: ${err.message}`);
+      } else {
+        writeToLog('INFO', '[Keyboard] Squeekboard desplegado correctamente');
+      }
+    });
+  }
+  return true;
+});
+
+ipcMain.handle('keyboard-hide', () => {
+  if (process.platform === 'linux') {
+    exec('busctl --user call sm.puri.OSK0 /sm/puri/OSK0 sm.puri.OSK0 SetVisible b false', (err) => {
+      if (err) {
+        writeToLog('ERROR', `[Keyboard] Error ocultando squeekboard: ${err.message}`);
+      } else {
+        writeToLog('INFO', '[Keyboard] Squeekboard ocultado correctamente');
+      }
+    });
+  }
+  return true;
 });
 
 // 7. Peticiones API genéricas (Bypass de CORS/SSL y inyección de token desde el main)
@@ -764,10 +808,58 @@ async function pollPort(): Promise<boolean> {
   });
 }
 
+// ── Rutina de auto-recuperación del POS vía ADB ──────────────────────────────
+async function autoHealPosBridge(): Promise<boolean> {
+  const host = process.env.POS_HOST || '127.0.0.1';
+  if (host !== '127.0.0.1' && host !== 'localhost') return false;
+
+  console.log('[POS Auto-Heal] Intentando auto-recuperación del bridge en el terminal POS...');
+  writeToLog('INFO', '[POS Auto-Heal] Iniciando rutina de auto-recuperación transparente del POS...');
+
+  return new Promise((resolve) => {
+    const recoveryCmd = [
+      'adb shell am task lock stop 2>/dev/null || true',
+      'adb shell input tap 560 717 2>/dev/null || true',
+      'adb shell input keyevent KEYCODE_ENTER 2>/dev/null || true',
+      'adb shell am start -n cl.centralparking.cparking_bridge/.MainActivity 2>/dev/null || true',
+      `adb forward tcp:${POS_PORT} tcp:${POS_PORT} 2>/dev/null || true`,
+    ].join(' && ');
+
+    exec(recoveryCmd, (err) => {
+      if (err) {
+        console.warn('[POS Auto-Heal] Advertencia al ejecutar comandos ADB de recuperación:', err.message);
+      }
+      setTimeout(() => {
+        const socket = net.createConnection({ port: POS_PORT, host });
+        socket.setTimeout(2000);
+        socket.on('connect', () => {
+          socket.destroy();
+          console.log('[POS Auto-Heal] ✅ Terminal POS auto-recuperado exitosamente.');
+          writeToLog('INFO', '[POS Auto-Heal] ✅ Conexión con el terminal POS restaurada con éxito.');
+          resolve(true);
+        });
+        socket.on('error', (e) => {
+          console.warn('[POS Auto-Heal] Socket aún no disponible tras recuperación:', e.message);
+          resolve(false);
+        });
+        socket.on('timeout', () => {
+          socket.destroy();
+          resolve(false);
+        });
+      }, 1500);
+    });
+  });
+}
+
 // ── Auto-detectar el puerto POS (Bridge TCP) ──────────────────────────────────
 async function autoDetectPosPort(): Promise<{ path: string; baudRate: number } | null> {
-  const ok = await pollPort();
+  let ok = await pollPort();
   const host = process.env.POS_HOST || '127.0.0.1';
+
+  if (!ok && (host === '127.0.0.1' || host === 'localhost')) {
+    ok = await autoHealPosBridge();
+  }
+
   if (ok) {
     console.log(`[POS] Terminal encontrado vía Bridge TCP (${host}:${POS_PORT})`);
     return { path: `${host}:${POS_PORT}`, baudRate: 0 };
@@ -874,10 +966,10 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
   const deviceInfo = await autoDetectPosPort();
   const host = process.env.POS_HOST || '127.0.0.1';
   if (!deviceInfo) {
-    posTransaction.status = 'error';
+    if (posTransaction) posTransaction.status = 'error';
     emitTxUpdate('error', { message: `Bridge TCP del terminal POS no encontrado (${host}:${POS_PORT}).` });
     clearTransaction();
-    throw new Error('Terminal POS no encontrado.');
+    throw new Error('Terminal POS no encontrado. Verifica la conexión USB.');
   }
 
   emitTxUpdate('sent');
@@ -942,7 +1034,7 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
     await closePort();
 
   } catch (err: any) {
-    posTransaction.status = 'error';
+    if (posTransaction) posTransaction.status = 'error';
     emitTxUpdate('error', { message: `No se pudo iniciar la transacción en el Bridge: ${err.message}` });
     clearTransaction();
     throw err;
@@ -981,20 +1073,23 @@ ipcMain.handle('pos-start-charge', async (event, amount: number, reference?: str
               console.log('[POS TCP] Objeto result del POS:', JSON.stringify(response.result, null, 2));
               const result = response.result ? mapKlapResponse(response.result) : null;
               console.log('[POS TCP] Resultado mapeado para frontend:', JSON.stringify(result, null, 2));
-              posTransaction!.result = result;
+              
+              if (posTransaction) {
+                posTransaction.result = result;
 
-              if (status === 'approved') {
-                posTransaction!.status = 'approved';
-                emitTxUpdate('approved');
-                console.log('[POS TCP] ✅ Transacción APROBADA (via polling):', JSON.stringify({ status, result }, null, 2));
-              } else if (status === 'cancelled') {
-                posTransaction!.status = 'cancelled';
-                emitTxUpdate('cancelled', { message: 'Transacción cancelada por el usuario.' });
-                console.warn('[POS TCP] 🚫 Transacción CANCELADA (via polling):', JSON.stringify({ status, result }, null, 2));
-              } else {
-                posTransaction!.status = 'rejected';
-                emitTxUpdate('rejected', { message: response.result?.RESULT_MESSAGE || 'Transacción rechazada o fallida' });
-                console.warn('[POS TCP] ❌ Transacción RECHAZADA (via polling):', JSON.stringify({ status, result }, null, 2));
+                if (status === 'approved') {
+                  posTransaction.status = 'approved';
+                  emitTxUpdate('approved');
+                  console.log('[POS TCP] ✅ Transacción APROBADA (via polling):', JSON.stringify({ status, result }, null, 2));
+                } else if (status === 'cancelled') {
+                  posTransaction.status = 'cancelled';
+                  emitTxUpdate('cancelled', { message: 'Transacción cancelada por el usuario.' });
+                  console.warn('[POS TCP] 🚫 Transacción CANCELADA (via polling):', JSON.stringify({ status, result }, null, 2));
+                } else {
+                  posTransaction.status = 'rejected';
+                  emitTxUpdate('rejected', { message: response.result?.RESULT_MESSAGE || 'Transacción rechazada o fallida' });
+                  console.warn('[POS TCP] ❌ Transacción RECHAZADA (via polling):', JSON.stringify({ status, result }, null, 2));
+                }
               }
               clearTransaction();
             }
@@ -1064,7 +1159,15 @@ ipcMain.handle('pos-get-transaction-status', async () => {
 
 // ── Handler: consultar historial de transacciones (GET_HISTORY) ──────────────
 ipcMain.handle('pos-get-history', async () => {
+  // Asegurar que el socket y el reenvío ADB estén activos (auto-recupera si el POS fue reconectado)
+  const device = await autoDetectPosPort();
   const host = process.env.POS_HOST || '127.0.0.1';
+
+  if (!device) {
+    console.warn(`[POS TCP] No se pudo conectar al Bridge del POS en ${host}:${POS_PORT} para GET_HISTORY`);
+    return { RESULT_CODE: '99', error: 'Bridge POS no disponible', count: 0, history: [] };
+  }
+
   return new Promise((resolve) => {
     let socket: net.Socket | null = null;
     let isSettled = false;
